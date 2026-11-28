@@ -1,32 +1,63 @@
-"""Deterministic bertso evaluation engine (syllable meter, rhyme, and potto).
+"""Deterministic Basque bertso evaluation engine (meter, rhyme, and potto).
 
-Follows standard bertsolaritza phonetic conventions (Agirrezabal / Bertsozale):
-  - Syllable counting with Basque diphthongs (ai, ei, oi, ui, au, eu) and
-    inter-word synalepha (vowel + optional 'h' + vowel).
-  - Stanza-by-stanza (bertso) evaluation without mixing separate stanzas.
-  - Valid phonetic equivalences in rhyme: stops p/b, t/d, k/g and sibilants
-    tx/ts/tz/s/z/x (not poor rhyme; poor rhyme = matching only on the final
-    vowel without sharing a 2-vowel phonetic core).
-  - Potto = exact repetition of the same rhyme word within the same bertso.
+Follows Basque bertsolarismo phonetic conventions (Agirrezabal / Bertsozale):
+  - Syllable range ``syllable_range(line) -> (lo, hi)`` treating inter-word
+    synalepha and oral hiatus contraction as optional in sung performance.
+  - Per-stanza evaluation (never conflating distinct stanzas).
+  - Phonetic equivalence classes: stops ``p/b``, ``t/d``, ``k/g``, sibilants
+    ``tx/ts/tz/s/z/x -> S``, nasals ``n/m -> n``, liquids ``rr/l/r -> r``.
+  - Two-tier rhyme check: valid syllable rhyme (final consonant + vowel + coda,
+    supporting monorhyme and adjacent pairs) and rich rhyme (2-vowel tail).
+  - Potto: exact repetition of the same rhyming word within a single stanza.
 """
 from __future__ import annotations
 
 import re
 
 __all__ = [
+    "METER_PATTERNS",
+    "METER_DISPLAY",
+    "syllable_range",
+    "syllable_distance",
     "count_syllables",
     "split_stanzas",
     "normalize_rhyme_phonetics",
+    "syllable_rhyme_tail",
     "rhyme_tail",
     "extract_rhyme_words",
+    "check_rhyme_quality",
     "check_potto_and_poor_rhyme",
     "check_potto",
+    "infer_meter",
+    "normalize_meter_name",
     "evaluate_stanza",
     "score_bertso",
 ]
 
-_VOWELS = set("aeiouáéíóúü")
+METER_PATTERNS: dict[str, list[int]] = {
+    "zortziko_handia": [10, 8, 10, 8, 10, 8, 10, 8],
+    "zortziko_txikia": [7, 6, 7, 6, 7, 6, 7, 6],
+    "hamarreko_handia": [10, 8, 10, 8, 10, 8, 10, 8, 10, 8],
+    "hamarreko_txikia": [7, 6, 7, 6, 7, 6, 7, 6, 7, 6],
+    "kopla_handia": [10, 8, 10, 8],
+    "kopla_txikia": [7, 6, 7, 6],
+}
+
+METER_DISPLAY: dict[str, str] = {
+    "zortziko_handia": "Zortziko handia (hg) / Lau puntuko handia (ip)",
+    "zortziko_txikia": "Zortziko txikia (hg) / Lau puntuko txikia (ip)",
+    "hamarreko_handia": "Hamarreko handia (hg) / Bost puntuko handia (ip)",
+    "hamarreko_txikia": "Hamarreko txikia (hg) / Bost puntuko txikia (ip)",
+    "kopla_handia": "Kopla handia",
+    "kopla_txikia": "Kopla txikia",
+}
+
 _YEAR_RE = re.compile(r"^\d{4}$")
+_STRICT_DIPH_RE = re.compile(r"ai|ei|oi|ui|au|eu")
+_SYNALEPHE_RE = re.compile(
+    r"(?<!ai)(?<!ei)(?<!oi)(?<!ui)(?<!au)(?<!eu)(?<=[aeiou])\s+h?[aeiou]"
+)
+_ORAL_HIATUS_RE = re.compile(r"ia|ie|io|ua|ue|uo|ea|oa")
 
 
 def _strip_accents(s: str) -> str:
@@ -34,26 +65,50 @@ def _strip_accents(s: str) -> str:
             .replace("ó", "o").replace("ú", "u").replace("ü", "u"))
 
 
+def syllable_range(line: str) -> tuple[int, int]:
+    """Return ``(lo, hi)`` valid sung syllable counts for a Basque verse line.
+
+    ``hi`` keeps inter-word boundaries and oral hiatuses separate; ``lo``
+    applies optional synalephas and oral hiatus contractions common in sung
+    bertsolarismo.
+    """
+    line_lower = _strip_accents(line.lower().strip())
+    if not line_lower:
+        return (0, 0)
+    vowels = len(re.findall(r"[aeiou]", line_lower))
+    if vowels == 0:
+        return (0, 0)
+    diph = len(_STRICT_DIPH_RE.findall(line_lower))
+    syn = len(_SYNALEPHE_RE.findall(line_lower))
+    oral = len(_ORAL_HIATUS_RE.findall(line_lower))
+    hi = max(1, vowels - diph)
+    lo = max(1, vowels - diph - syn - oral)
+    return (lo, hi)
+
+
+def syllable_distance(line: str, target: int) -> int:
+    """Return ``0`` if ``target`` falls inside ``syllable_range(line)``, else gap."""
+    lo, hi = syllable_range(line)
+    if lo <= target <= hi:
+        return 0
+    return target - hi if target > hi else lo - target
+
+
 def count_syllables(line: str) -> int:
-    """Count syllables in a Basque verse line (diphthongs + synalepha)."""
+    """Count syllables using standard diphthongs and inter-word synalephas."""
     line_lower = _strip_accents(line.lower().strip())
     if not line_lower:
         return 0
-    vowels = re.findall(r"[aeiou]", line_lower)
-    base_count = len(vowels)
-    if base_count == 0:
+    vowels = len(re.findall(r"[aeiou]", line_lower))
+    if vowels == 0:
         return 0
-    diphthongs = len(re.findall(r"ai|ei|oi|ui|au|eu", line_lower))
-    # Synalepha between a simple final vowel (not second element of a diphthong) and an initial vowel
-    synalephas = len(re.findall(
-        r"(?<!ai)(?<!ei)(?<!oi)(?<!ui)(?<!au)(?<!eu)(?<=[aeiou])\s+h?[aeiou]",
-        line_lower,
-    ))
-    return max(1, base_count - diphthongs - synalephas)
+    diphthongs = len(_STRICT_DIPH_RE.findall(line_lower))
+    synalephas = len(_SYNALEPHE_RE.findall(line_lower))
+    return max(1, vowels - diphthongs - synalephas)
 
 
 def split_stanzas(bertso_text: str) -> list[list[str]]:
-    """Split text into stanzas (bertsos) separated by blank lines."""
+    """Split text into stanzas separated by blank lines."""
     stanzas: list[list[str]] = []
     cur: list[str] = []
     for raw in bertso_text.replace("\r\n", "\n").split("\n"):
@@ -72,14 +127,33 @@ def split_stanzas(bertso_text: str) -> list[list[str]]:
 
 
 def normalize_rhyme_phonetics(word: str) -> str:
-    """Normalize valid Basque rhyme phonetic equivalences (PTK/BDG and sibilants)."""
+    """Normalize valid Basque bertsolarismo phonetic equivalence classes."""
     w = _strip_accents(word.lower())
     w = re.sub(r"[^a-zñ]", "", w)
     w = w.replace("b", "p").replace("d", "t").replace("g", "k")
+    w = w.replace("m", "n").replace("rr", "r").replace("l", "r")
     for sib in ("tx", "ts", "tz", "s", "z", "x"):
         w = w.replace(sib, "S")
-    w = w.replace("h", "")
-    return w
+    return w.replace("h", "")
+
+
+def syllable_rhyme_tail(word: str) -> str:
+    """Normalized final-syllable rhyme core (onset consonant + vowel nucleus + coda).
+
+    For words ending in a vowel pair (e.g. ``-ia``, ``-ea``, ``-ua`` such as
+    ``ustia`` / ``guztia``), walks back across the vowel cluster plus its onset
+    consonant (``-tia``) so open vowel-pair rhymes are never truncated to 1 char.
+    """
+    w = normalize_rhyme_phonetics(word)
+    vowel_pos = [i for i, ch in enumerate(w) if ch in "aeiou"]
+    if not vowel_pos:
+        return w
+    start = vowel_pos[-1]
+    while start > 0 and w[start - 1] in "aeiou":
+        start -= 1
+    if start > 0 and w[start - 1] not in "aeiou":
+        start -= 1
+    return w[start:]
 
 
 def rhyme_tail(word: str, n_vowels: int = 2) -> str:
@@ -100,19 +174,26 @@ def _last_word(line: str) -> str:
 
 
 def extract_rhyme_words(bertso_text: str | list[str],
-                        even_only: bool = True) -> list[str]:
-    """Extract line-final words (even lines / puntuak by default)."""
-    if isinstance(bertso_text, str):
-        lines = [ln.strip() for ln in bertso_text.strip().split("\n")
-                 if ln.strip() and not _YEAR_RE.match(ln.strip())]
-    else:
-        lines = [ln.strip() for ln in bertso_text if ln.strip()]
+                        even_only: bool = True,
+                        preserve_empty: bool = False) -> list[str]:
+    """Extract final words of rhyming lines (even lines = puntuak by default).
 
-    # If the first line is a standalone bertsolari name (single word without
-    # punctuation in a bertsoaldi), skip it to preserve even/odd line parity.
-    if len(lines) >= 5 and len(lines[0].split()) == 1 and lines[0][0].isupper():
-        if not any(ch in lines[0] for ch in ",.;:!?"):
-            lines = lines[1:]
+    When ``preserve_empty=True``, empty lines are kept in line-index counting so
+    that missing lines do not shift odd/even rhyme parity.
+    """
+    if isinstance(bertso_text, str):
+        raw_lines = [ln.strip() for ln in bertso_text.strip().split("\n")]
+        lines = (raw_lines if preserve_empty
+                 else [ln for ln in raw_lines if ln and not _YEAR_RE.match(ln)])
+    else:
+        lines = ([ln.strip() for ln in bertso_text] if preserve_empty
+                 else [ln.strip() for ln in bertso_text if ln.strip()])
+
+    # Skip a standalone speaker label (single capitalized word) in bertsoaldiak
+    if (not preserve_empty and len(lines) >= 5
+            and len(lines[0].split()) == 1 and lines[0][0].isupper()
+            and not any(ch in lines[0] for ch in ",.;:!?")):
+        lines = lines[1:]
 
     words: list[str] = []
     for i, line in enumerate(lines):
@@ -124,56 +205,134 @@ def extract_rhyme_words(bertso_text: str | list[str],
     return words
 
 
-def check_potto_and_poor_rhyme(rhyme_words: list[str]) -> tuple[bool, bool]:
-    """Detect potto and poor rhyme (errima pobrea) within a bertso.
+def check_rhyme_quality(rhyme_words: list[str]) -> dict:
+    """Evaluate potto, valid syllable rhyme, and rich 2-vowel rhyme.
 
-    - ``has_potto``: exact same word repeated in rhyme position.
-    - ``has_poor_rhyme``: majority of pairs do NOT share a 2-vowel phonetic
-      tail (e.g., matching only the final vowel or not rhyming). Phonetic
-      equivalences p/b, t/d, k/g, and sibilants are accepted as valid rhymes,
-      not poor rhyme.
+    Accepts both standard monorhyme (>=50% of all pairs matching) and paired
+    adjacent rhymes (e.g. 2-4 / 6-8).
     """
     if len(rhyme_words) < 2:
-        return False, False
+        return {"has_potto": False, "valid_rhyme": False,
+                "rich_rhyme": False, "has_poor_rhyme": len(rhyme_words) > 0}
 
     has_potto = len(rhyme_words) != len(set(rhyme_words))
+    t_syl = [syllable_rhyme_tail(w) for w in rhyme_words]
+    t_rich = [rhyme_tail(w, n_vowels=2) for w in rhyme_words]
+    n = len(rhyme_words)
+    tot = n * (n - 1) // 2
 
-    tails2 = [rhyme_tail(w, n_vowels=2) for w in rhyme_words]
-    total_pairs = 0
-    matching_pairs = 0
-    for i in range(len(tails2)):
-        for j in range(i + 1, len(tails2)):
-            total_pairs += 1
-            if tails2[i] == tails2[j]:
-                matching_pairs += 1
+    syl_pairs = sum(
+        len(t_syl[i]) >= 2 and t_syl[i] == t_syl[j]
+        for i in range(n) for j in range(i + 1, n)
+    )
+    rich_pairs = sum(
+        t_rich[i] == t_rich[j]
+        for i in range(n) for j in range(i + 1, n)
+    )
+    adj_valid = (
+        n >= 4 and all(
+            len(t_syl[i]) >= 2 and t_syl[i] == t_syl[i + 1]
+            for i in range(0, n - 1, 2)
+        )
+    )
+    adj_rich = (
+        n >= 4 and all(
+            t_rich[i] == t_rich[i + 1]
+            for i in range(0, n - 1, 2)
+        )
+    )
 
-    # If fewer than half of the pairs share a 2-vowel phonetic core, rhyme is poor or broken.
-    has_poor_rhyme = (matching_pairs / max(1, total_pairs)) < 0.5
-    return has_potto, has_poor_rhyme
+    valid_rhyme = (syl_pairs / max(1, tot) >= 0.5) or adj_valid
+    rich_rhyme = (rich_pairs / max(1, tot) >= 0.5) or adj_rich
+    return {
+        "has_potto": has_potto,
+        "valid_rhyme": valid_rhyme,
+        "rich_rhyme": rich_rhyme,
+        "has_poor_rhyme": not valid_rhyme,
+    }
+
+
+def check_potto_and_poor_rhyme(rhyme_words: list[str]) -> tuple[bool, bool]:
+    """Return ``(has_potto, has_poor_rhyme)`` within a stanza."""
+    if len(rhyme_words) < 2:
+        return False, False
+    q = check_rhyme_quality(rhyme_words)
+    return q["has_potto"], q["has_poor_rhyme"]
 
 
 def check_potto(rhyme_words: list[str]) -> bool:
-    """Compatibility wrapper returning only whether a potto is present."""
+    """Return whether the rhyming words contain a potto."""
     potto, _ = check_potto_and_poor_rhyme(rhyme_words)
     return potto
 
 
-def evaluate_stanza(lines: list[str]) -> dict:
-    """Evaluate a stanza (bertso): syllables per line, rhymes, potto, and poor rhyme."""
+def normalize_meter_name(raw_neurria: str | None) -> str | None:
+    """Map a BDB/header ``neurria`` string to a canonical key in ``METER_PATTERNS``."""
+    if not raw_neurria:
+        return None
+    s = raw_neurria.lower().strip()
+    if s in METER_PATTERNS:
+        return s
+    if "zortziko handi" in s or "lau puntuko handi" in s:
+        return "zortziko_handia"
+    if "zortziko txiki" in s or "lau puntuko txiki" in s:
+        return "zortziko_txikia"
+    if "hamarreko handi" in s or "bost puntuko handi" in s:
+        return "hamarreko_handia"
+    if "hamarreko txiki" in s or "bost puntuko txiki" in s:
+        return "hamarreko_txikia"
+    if "kopla handi" in s:
+        return "kopla_handia"
+    if "kopla txiki" in s:
+        return "kopla_txikia"
+    return None
+
+
+def infer_meter(lines: list[str], min_line_ratio: float = 0.75) -> str | None:
+    """Infer canonical meter key from line count and calibrated ``syllable_range``.
+
+    Returns ``None`` if no known meter matches at least ``min_line_ratio`` of
+    the lines (preventing mislabeling irregular or non-standard stanzas).
+    """
+    clean = [ln.strip() for ln in lines if ln.strip()]
+    n = len(clean)
+    best_meter = None
+    best_score = -1.0
+    for name, pattern in METER_PATTERNS.items():
+        if len(pattern) != n:
+            continue
+        exact = sum(syllable_distance(ln, t) == 0 for ln, t in zip(clean, pattern))
+        ratio = exact / n
+        if ratio >= min_line_ratio and ratio > best_score:
+            best_score = ratio
+            best_meter = name
+    return best_meter
+
+
+def evaluate_stanza(lines: list[str], preserve_empty: bool = False) -> dict:
+    """Evaluate a stanza: syllable counts/ranges, rhymes, potto, and inferred meter."""
     syllables = [count_syllables(ln) for ln in lines]
-    rhymes = extract_rhyme_words(lines, even_only=True)
-    has_potto, has_poor = check_potto_and_poor_rhyme(rhymes)
+    ranges = [syllable_range(ln) for ln in lines]
+    rhymes = extract_rhyme_words(lines, even_only=True, preserve_empty=preserve_empty)
+    q = check_rhyme_quality(rhymes) if len(rhymes) >= 2 else {
+        "has_potto": False, "valid_rhyme": False,
+        "rich_rhyme": False, "has_poor_rhyme": True,
+    }
     return {
         "lines": len(lines),
         "syllables": syllables,
+        "syllable_ranges": ranges,
         "rhyme_words": rhymes,
-        "has_potto": has_potto,
-        "has_poor_rhyme": has_poor,
+        "has_potto": q["has_potto"],
+        "valid_rhyme": q["valid_rhyme"],
+        "rich_rhyme": q["rich_rhyme"],
+        "has_poor_rhyme": q["has_poor_rhyme"],
+        "inferred_meter": infer_meter(lines),
     }
 
 
 def score_bertso(bertso: dict) -> int:
-    """Assign a quality score by evaluating stanza by stanza."""
+    """Assign a quality score by evaluating the bertso stanza by stanza."""
     score = 0
     if str(bertso.get("quality_tier")) == "1" or bertso.get("is_anthology"):
         score += 50

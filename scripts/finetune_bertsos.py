@@ -42,7 +42,9 @@ from src.bertso_decode import (  # noqa: E402
     METER_PATTERNS,
     build_bertso_prompt,
     compute_bertso_reward,
+    generate_guided_bertso,
 )
+from src.bertso_eval import extract_rhyme_words, normalize_meter_name  # noqa: E402
 from src.model import ModelConfig, RetNetModel, build_model  # noqa: E402
 from src.optim import build_muon_optimizer  # noqa: E402
 from src.train import (  # noqa: E402
@@ -89,14 +91,19 @@ def load_bertso_units(bin_path: str | Path, manifest_path: str | Path
                 dev_units.append(chunk)
             else:
                 train_units.append(chunk)
-                # Extract header up to [BERTSOA]\n for GRPO prompts
-                idx = chunk.find(b"[BERTSOA]\n")
-                if idx != -1:
-                    hdr = chunk[:idx + len(b"[BERTSOA]\n")].decode("utf-8", errors="ignore")
-                    neurria = str(rec.get("neurria", "")).lower()
-                    meter = ("zortziko_txikia" if "txikia" in neurria
-                             else "zortziko_handia")
-                    prompts.append((meter, hdr))
+                # Only include prompts with a known canonical meter (never map unknown -> zortziko_handia)
+                m_key = rec.get("meter_key")
+                if not m_key or m_key == "unknown":
+                    m_key = normalize_meter_name(rec.get("neurria"))
+                if m_key and m_key in METER_PATTERNS:
+                    # Cut prompt BEFORE [OINAK: (or before [BERTSOA]) so generation aligns with SFT
+                    cut = chunk.find(b"[OINAK:")
+                    if cut == -1:
+                        cut = chunk.find(b"[BERTSOA]\n")
+                    if cut != -1:
+                        hdr = chunk[:cut].decode("utf-8", errors="ignore")
+                        if hdr.strip():
+                            prompts.append((m_key, hdr))
 
     if not train_units:
         raise ValueError(f"Sin unidades de entrenamiento en {manifest_path}")
@@ -392,6 +399,121 @@ def run_grpo(args, model: RetNetModel, device: torch.device) -> dict:
     }
 
 
+def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
+    """RFT / STaR: generate with O(1) guided decoder, filter by calibrated verifier, SFT."""
+    train_units, dev_units, prompts_pool = load_bertso_units(
+        args.bertsos_bin, args.bertsos_manifest)
+    if not prompts_pool:
+        for meter, gaia in _DEFAULT_PROMPTS:
+            prompts_pool.append((meter, build_bertso_prompt(meter=meter, gaia=gaia)))
+
+    rng = random.Random(args.seed)
+    accepted_units: list[bytes] = []
+    rewards_all: list[float] = []
+    t0 = time.monotonic()
+
+    log.info("RFT sampling %d prompts (candidates=%d)...",
+             args.rft_samples, args.rft_candidates)
+    for i in range(args.rft_samples):
+        meter, prompt_str = rng.choice(prompts_pool)
+        res = generate_guided_bertso(
+            model, prompt_str, meter=meter,
+            num_candidates=args.rft_candidates,
+            temperature=args.temperature, top_p=0.9,
+            plan_oinak=True, seed=args.seed * 10000 + i, device=device)
+        rewards_all.append(res["reward"])
+        if res["is_valid_bertso"] or res["reward"] >= args.rft_min_reward:
+            rw = extract_rhyme_words(res["lines"], even_only=True)
+            oinak_line = f"[OINAK: {', '.join(rw)}]\n" if rw else ""
+            full_txt = f"{prompt_str}{oinak_line}[BERTSOA]\n{res['text']}\n\n<|endoftext|>\n\n"
+            accepted_units.append(full_txt.encode("utf-8"))
+
+    pass_rate = len(accepted_units) / max(1, args.rft_samples)
+    mean_r = sum(rewards_all) / max(1, len(rewards_all))
+    log.info("RFT collected %d/%d accepted stanzas (pass_rate=%.1f%%, mean_reward=%.2f)",
+             len(accepted_units), args.rft_samples, 100.0 * pass_rate, mean_r)
+
+    before = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                      args.mask_header, args.dtype, device)
+    best_path = Path(args.out_dir) / "bertso_rft_best.pt"
+    out_path = Path(args.out_dir) / "bertso_rft.pt"
+
+    if args.optimizer == "muon":
+        opt = build_muon_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        opt = torch.optim.AdamW(
+            split_params_by_decay(model, args.weight_decay),
+            lr=args.lr, betas=(0.9, 0.95))
+    sched = CosineWithWarmup(opt, args.lr, max(1, args.warmup_steps),
+                             max(1, args.max_steps), floor_lr=args.lr * 0.1)
+
+    best_bpb = before["bpb"]
+    saved_best = False
+    if accepted_units:
+        for step in range(1, args.max_steps + 1):
+            opt.zero_grad(set_to_none=True)
+            # Mix 50% verified RFT self-generated stanzas + 50% gold train stanzas
+            n_rft = max(1, args.batch_size // 2)
+            n_gold = args.batch_size - n_rft
+            rft_batch = [accepted_units[rng.randrange(len(accepted_units))]
+                         for _ in range(n_rft)]
+            gold_batch = [train_units[rng.randrange(len(train_units))]
+                          for _ in range(n_gold)]
+            mix = rft_batch + gold_batch
+            x, y = make_sft_batch(mix, list(range(len(mix))), args.seq_len, args.mask_header)
+            x, y = x.to(device), y.to(device)
+            with _amp_ctx(device, args.dtype):
+                logits = model(x)
+                logits_f = logits.reshape(-1, 256).float()
+                ce = F.cross_entropy(logits_f, y.reshape(-1), ignore_index=-100)
+                loss = ce
+                if args.z_loss > 0.0:
+                    valid_mask = y.reshape(-1) != -100
+                    if valid_mask.any():
+                        z = torch.logsumexp(logits_f[valid_mask], dim=-1).square().mean()
+                        loss = ce + args.z_loss * z
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            opt.step()
+            sched.step()
+
+            if args.log_every and (step % args.log_every == 0 or step == 1):
+                log.info("RFT step %d/%d loss %.4f bpb %.4f lr %.2e",
+                         step, args.max_steps, ce.item(), ce.item() / math.log(2.0),
+                         sched.get_lr())
+            if args.eval_every and step % args.eval_every == 0:
+                ev = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                              args.mask_header, args.dtype, device)
+                if ev["bpb"] < best_bpb:
+                    best_bpb = ev["bpb"]
+                    save_checkpoint(best_path, model, opt, sched, step)
+                    saved_best = True
+                log.info("RFT EVAL step %d: dev_bpb %.4f", step, ev["bpb"])
+    else:
+        log.warning("RFT: 0 accepted stanzas (pass_rate=0%%); keeping SFT weights unchanged.")
+
+    after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                     args.mask_header, args.dtype, device)
+    save_checkpoint(out_path, model, opt, sched, args.max_steps)
+    if after["bpb"] < best_bpb or not saved_best:
+        best_bpb = after["bpb"]
+        save_checkpoint(best_path, model, opt, sched, args.max_steps)
+    log.info("RFT saved to %s (best=%s) | dev_bpb %.4f -> %.4f (%.1fs)",
+             out_path, best_path, before["bpb"], after["bpb"], time.monotonic() - t0)
+    return {
+        "mode": "rft",
+        "checkpoint": str(out_path),
+        "best_checkpoint": str(best_path),
+        "accepted": len(accepted_units),
+        "sampled": args.rft_samples,
+        "pass_rate": pass_rate,
+        "mean_sample_reward": mean_r,
+        "dev_bpb_before": before["bpb"],
+        "dev_bpb_after": after["bpb"],
+        "steps": args.max_steps,
+    }
+
+
 def _parse_dtype(s: str) -> torch.dtype:
     return {"bf16": torch.bfloat16, "float32": torch.float32,
             "fp32": torch.float32}[s.lower()]
@@ -400,11 +522,11 @@ def _parse_dtype(s: str) -> torch.dtype:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", default="sft", choices=["sft", "grpo"])
+    ap.add_argument("--mode", default="sft", choices=["sft", "rft", "grpo"])
     ap.add_argument("--base-checkpoint", default=None,
                     help="base model checkpoint (sft mode)")
     ap.add_argument("--sft-checkpoint", default=None,
-                    help="SFT checkpoint (grpo mode)")
+                    help="SFT checkpoint (rft / grpo modes)")
     ap.add_argument("--from-scratch", action="store_true",
                     help="allow running without a prior checkpoint (smoke tests only)")
     ap.add_argument("--bertsos-bin", default="data/bertsos.bin")
@@ -433,6 +555,13 @@ def main() -> None:
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
     ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
     ap.add_argument("--no-mask-header", dest="mask_header", action="store_false")
+    # RFT (STaR)
+    ap.add_argument("--rft-samples", type=int, default=64,
+                    help="guided stanzas generated for RFT filtering")
+    ap.add_argument("--rft-candidates", type=int, default=8,
+                    help="O(1) line candidates per verse during RFT generation")
+    ap.add_argument("--rft-min-reward", type=float, default=6.0,
+                    help="minimum reward threshold to accept an RFT stanza")
     # GRPO
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--prompts-per-step", type=int, default=4,
@@ -441,7 +570,7 @@ def main() -> None:
                     help="clipped policy update passes per rollout batch")
     ap.add_argument("--clip-eps", type=float, default=0.2,
                     help="PPO/GRPO probability ratio clipping epsilon")
-    ap.add_argument("--max-gen-bytes", type=int, default=260)
+    ap.add_argument("--max-gen-bytes", type=int, default=420)
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--beta-kl", type=float, default=0.04)
     # execution
@@ -451,7 +580,7 @@ def main() -> None:
     ap.add_argument("--cpu", action="store_true")
     args = ap.parse_args()
 
-    ckpt_in = args.sft_checkpoint if args.mode == "grpo" else args.base_checkpoint
+    ckpt_in = args.sft_checkpoint if args.mode in ("rft", "grpo") else args.base_checkpoint
     if not ckpt_in and not args.from_scratch:
         ap.error("provide --base-checkpoint / --sft-checkpoint or --from-scratch for smoke")
 
@@ -474,7 +603,12 @@ def main() -> None:
         model.load_state_dict(ckpt["model"])
         log.info("loaded weights from %s", ckpt_in)
 
-    res = run_grpo(args, model, device) if args.mode == "grpo" else run_sft(args, model, device)
+    if args.mode == "grpo":
+        res = run_grpo(args, model, device)
+    elif args.mode == "rft":
+        res = run_rft(args, model, device)
+    else:
+        res = run_sft(args, model, device)
     log.info("Phase 3 summary: %s", json.dumps(res, ensure_ascii=False))
 
 

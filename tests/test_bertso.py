@@ -227,13 +227,71 @@ def test_reward_y_decodificacion_guiada_o1():
     r_bad = compute_bertso_reward(bad_stanza, meter="zortziko_handia")
     assert r_good["reward"] > 5.0 and r_bad["reward"] < 0.0
     assert r_good["has_potto"] is False and r_bad["has_potto"] is True
-    assert r_good["exact_syllables"] >= 5
+    assert r_good["exact_syllables"] >= 7
+    assert r_good["is_valid_bertso"] is True and r_bad["is_valid_bertso"] is False
 
     torch.manual_seed(0)
     m = build_model(ModelConfig(hidden_dim=32, num_layers=1, num_heads=4,
                                 ffn_dim=64, retention_mode="gated")).float()
+    # Prompt without [BERTSOA] exercises Stage A Chain-of-Rhyme [OINAK] planning + Stage B early abandon
     prompt = build_bertso_prompt(meter="kopla_handia", gaia="Negua")
+    assert "[BERTSOA]" not in prompt
     res = generate_guided_bertso(m, prompt, meter="kopla_handia",
                                  num_candidates=2, max_line_bytes=20, seed=0)
     assert len(res["lines"]) == 4
     assert isinstance(res["reward"], float)
+
+
+def test_calibrated_verifier_optional_synalepha_pairs_and_prose_negative_control():
+    """Calibrated verifier accepts optional synalepha + paired/Xenpelar rhymes and rejects Basque prose."""
+    from src.bertso_decode import compute_bertso_reward
+    from src.bertso_eval import (
+        check_rhyme_quality,
+        infer_meter,
+        syllable_distance,
+        syllable_range,
+    )
+
+    # Optional synalepha: sung line matches 10 syllables
+    lo, hi = syllable_range("milagro aundiz ikusiko da")
+    assert lo <= 10 <= hi and syllable_distance("milagro aundiz ikusiko da", 10) == 0
+
+    # Classic Xenpelar syllable rhyme (-Sa) is valid; rich (-atu) is both valid and rich
+    q_xen = check_rhyme_quality(["pasa", "gauza", "ametsa", "baneza"])
+    assert q_xen["valid_rhyme"] is True and q_xen["has_potto"] is False
+    q_rich = check_rhyme_quality(["saiatu", "nekatu", "ukatu", "topatu"])
+    assert q_rich["valid_rhyme"] is True and q_rich["rich_rhyme"] is True
+    # Paired rhyme (2-4 / 6-8) is valid, not flagged poor
+    q_pair = check_rhyme_quality(["saiatu", "nekatu", "ustia", "guztia"])
+    assert q_pair["valid_rhyme"] is True
+
+    # Meter inference distinguishes zortziko_handia vs kopla_txikia vs prose
+    zh = [
+        "Ni burrundaka mendirik mendi", "hor egiten naiz saiatu,",
+        "hega txikikin nere hegara", "egun guztian nekatu,",
+        "baina hala ta ere nere burua", "nik ezin neike ukatu,",
+        "lanian saiatzen naiz baino", "lorerik ezin topatu.",
+    ]
+    assert infer_meter(zh) == "zortziko_handia"
+    prose_8 = [
+        "Donostiako Udalak eta Ekonomia Sustapeneko sailburuak",
+        "orain arte egindako ekarpena aurkeztu dute gaur goizean.",
+        "Horretarako herritarrek proposatutako neurriak aztertuko",
+        "dira datorren astean egingo den osoko bilkuran.",
+        "Bestalde, garraio publikoaren erabilera sustatzeko kanpaina",
+        "berri bat jarriko da martxan auzo guztietan zehar.",
+        "Udal gobernuak adierazi du aurrekontua handituko dela",
+        "datozen urteetan proiektu estrategiko hauek gauzatzeko.",
+    ]
+    assert infer_meter(prose_8) is None
+    assert compute_bertso_reward("\n".join(prose_8), meter="zortziko_handia")["is_valid_bertso"] is False
+
+
+def test_empty_lines_do_not_shift_rhyme_parity():
+    """Regression: empty lines must stay at their line indices so odd/even rhyme parity is preserved."""
+    from src.bertso_decode import compute_bertso_reward
+    # Line 2 is empty; line 3 (odd!) ends in 'saiatu' and MUST NOT be extracted as an even rhyme word
+    text = "Lehenengo lerro luzea\n\nHirugarren lerroa saiatu\nLaugarren lerroa nekatu\n"
+    res = compute_bertso_reward(text, meter="kopla_handia")
+    assert res["eval"]["rhyme_words"] == ["nekatu"]
+    assert res["is_valid_bertso"] is False

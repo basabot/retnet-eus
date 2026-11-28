@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Packs validated bertsos into a continuous binary stream (bertsos.bin).
+"""Pack validated bertsos from JSONL into a continuous binary stream (bertsos.bin).
 
-Key features:
-  - Filters corrupt/metadata-only records (fail-safe) and deduplicates by ``id``.
-  - Packs per stanza (``--per-stanza``, enabled by default) or full poem.
-  - Injects automatic **Chain-of-Rhyme** planning ``[OINAK: w1, w2, ...]``
-    extracted with :mod:`src.bertso_eval`, alongside ``[KALITATEA]``, ``[EGILEA]``,
-    ``[NEURRIA]``, ``[DOINUA]``, ``[LANA]``, ``[GAIA]``, and the ``[BERTSOA]``
-    marker to support header-masked loss during SFT.
+Features:
+  - Filters corrupted/metadata records (fail-safe) and deduplicates by ``id``.
+  - Per-stanza packing (``--per-stanza``, default) or full-poem mode.
+  - Auto-infers canonical ``[NEURRIA]`` and ``meter_key`` via calibrated
+    :func:`src.bertso_eval.infer_meter` when source metadata lacks a meter.
+  - Injects automatic Chain-of-Rhyme planning ``[OINAK: w1, w2, ...]`` followed
+    by ``[BERTSOA]`` so SFT, RFT, GRPO, and O(1) guided decoding share the exact
+    same prompt/completion boundary.
 """
 from __future__ import annotations
 
@@ -17,7 +18,13 @@ import os
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src.bertso_eval import extract_rhyme_words, split_stanzas  # noqa: E402
+from src.bertso_eval import (  # noqa: E402
+    METER_DISPLAY,
+    extract_rhyme_words,
+    infer_meter,
+    normalize_meter_name,
+    split_stanzas,
+)
 
 RAW_FILE = "data/bertsos_raw.jsonl"
 OUT_BIN = "data/bertsos.bin"
@@ -34,11 +41,11 @@ def is_valid_bertso_record(data: dict) -> bool:
     return len(lines) >= 4
 
 
-def _format_header(data: dict, oinak: list[str] | None,
+def _format_header(data: dict, neurria_display: str,
+                   oinak: list[str] | None,
                    txanda: str | None = None) -> str:
     tier = str(data.get("quality_tier", "2"))
     author = str(data.get("egilea", "Ezezaguna")).strip() or "Ezezaguna"
-    neurria = str(data.get("neurria", "")).strip()
     gaia = str(data.get("gaia", "")).strip()
     doinua = str(data.get("doinua", "")).strip()
     lana = str(data.get("lana", "")).strip()
@@ -46,8 +53,8 @@ def _format_header(data: dict, oinak: list[str] | None,
     header = f"[KALITATEA: {tier}]\n[EGILEA: {author}]\n"
     if txanda:
         header += f"[TXANDA: {txanda}]\n"
-    if neurria and neurria != "Ezezaguna":
-        header += f"[NEURRIA: {neurria}]\n"
+    if neurria_display and neurria_display != "Ezezaguna":
+        header += f"[NEURRIA: {neurria_display}]\n"
     if doinua:
         header += f"[DOINUA: {doinua}]\n"
     if lana:
@@ -72,6 +79,7 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
     seen_ids: set[str] = set()
     skipped_corrupt = 0
     skipped_dup = 0
+    inferred_count = 0
     current_offset = 0
 
     with open(raw_file, "r", encoding="utf-8") as f:
@@ -93,27 +101,43 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
             if bid:
                 seen_ids.add(bid)
 
+            raw_neurria = str(data.get("neurria", "")).strip()
+            src_meter_key = normalize_meter_name(raw_neurria)
+
             text = str(data["testua"]).strip()
-            units: list[tuple[str, list[str], str | None]] = []
+            units: list[tuple[str, list[str], list[str], str | None]] = []
             if per_stanza:
                 for st in split_stanzas(text):
                     txanda = None
                     body_lines = list(st)
-                    if body_lines and body_lines[0].startswith("[TXANDA: ") and body_lines[0].endswith("]"):
+                    if (body_lines and body_lines[0].startswith("[TXANDA: ")
+                            and body_lines[0].endswith("]")):
                         txanda = body_lines[0][len("[TXANDA: "):-1].strip()
                         body_lines = body_lines[1:]
                     if len(body_lines) < 4:
                         continue
                     oinak = extract_rhyme_words(body_lines, even_only=True) if include_oinak else []
-                    units.append(("\n".join(body_lines), oinak, txanda))
+                    units.append(("\n".join(body_lines), body_lines, oinak, txanda))
             else:
                 stanzas = split_stanzas(text)
-                oinak = (extract_rhyme_words(stanzas[0], even_only=True)
+                first_lines = stanzas[0] if stanzas else text.splitlines()
+                oinak = (extract_rhyme_words(first_lines, even_only=True)
                          if (include_oinak and stanzas) else [])
-                units.append((text, oinak, None))
+                units.append((text, first_lines, oinak, None))
 
-            for s_idx, (body, oinak, txanda) in enumerate(units):
-                header = _format_header(data, oinak if include_oinak else None, txanda=txanda)
+            for s_idx, (body, body_lines, oinak, txanda) in enumerate(units):
+                meter_key = src_meter_key
+                neurria_display = raw_neurria
+                if meter_key is None:
+                    meter_key = infer_meter(body_lines)
+                    if meter_key is not None:
+                        neurria_display = METER_DISPLAY[meter_key]
+                        inferred_count += 1
+                    else:
+                        neurria_display = "Ezezaguna"
+
+                header = _format_header(
+                    data, neurria_display, oinak if include_oinak else None, txanda=txanda)
                 encoded_bytes = (header + body).encode("utf-8") + EOS
                 bytes_list.append(encoded_bytes)
                 manifest_entries.append({
@@ -122,7 +146,9 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
                     "author": str(data.get("egilea", "Ezezaguna")).strip() or "Ezezaguna",
                     "txanda": txanda,
                     "tier": str(data.get("quality_tier", "2")),
-                    "neurria": str(data.get("neurria", "Ezezaguna")),
+                    "neurria": neurria_display or "Ezezaguna",
+                    "meter_key": meter_key or "unknown",
+                    "num_lines": len(body_lines),
                     "oinak": oinak,
                     "start_byte": current_offset,
                     "byte_len": len(encoded_bytes),
@@ -141,12 +167,14 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
     stats = {
         "packed": len(manifest_entries),
         "unique_docs": len(seen_ids),
+        "inferred_meters": inferred_count,
         "bytes": current_offset,
         "skipped_corrupt": skipped_corrupt,
         "skipped_dup": skipped_dup,
     }
-    print(f"Packed {stats['packed']} bertso units ({stats['unique_docs']} docs) "
-          f"into {out_bin} ({stats['bytes']} B; skipped corrupt={skipped_corrupt}, dup={skipped_dup}).")
+    print(f"Packed {stats['packed']} bertso units ({stats['unique_docs']} docs, "
+          f"inferred_meters={inferred_count}) into {out_bin} "
+          f"({stats['bytes']} B; skipped corrupt={skipped_corrupt}, dup={skipped_dup}).")
     return stats
 
 

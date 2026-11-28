@@ -47,10 +47,10 @@
    - **Zehaztasuna eta Optimizazioa:** `fp32` master pisuak + `autocast(bf16)`, `fp32` egoera errekurrentea `s`, RoPE, `z-loss`, **Muon hibridoa** (`src/optim.py`) edo `AdamW`, **WSD** (*Warmup-Stable-Decay*) edo `Cosine`, `--compile` eta Triton `flash-linear-attention` (`--use-fla`) konexio aukerakoa.
    - **Ebaluazio Justua:** `StratifiedDevEvaluator` eta `StratifiedBPEDevEvaluator` moduluak eredu biak **`bits/byte`** metrika zehatz berdinean konparatzen dituzte `corpus_dev.bin` leiho estratifikatu berdinetan.
 
-4. **Bertsolaritza (3. Fasea — O(1) Dekodifikazio Gidatua eta RLVR):**
+4. **Bertsolaritza (3. Fasea — Pipeline Esperimentala, 5M Lehen Balidazioa):**
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
-   - 3. fasean bertso egituratuetan doitzen da (Armiarmako klasikoak jabari publikoan + BDB transkripzioak `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` eta **`[OINAK]`** *Chain-of-Rhyme* plangintzarekin), goiburu maskaratuko **SFT** eta **GRPO** (RLVR) bidez.
-   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du, $K$ bertso-lerro hautagai sortzen ditu eta `src/bertso_eval.py` egiaztatzaile deterministarekin (silabak, `p/b`/`t/d`/`k/g`/txistukari errima fonetikoa eta *potto* debekua) onena hautatzen du.
+   - 3. fasean bertso egituratuen pipeline esperimentala inplementatu da (Armiarmako klasikoak jabari publikoan + BDB transkripzioak `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` eta **`[OINAK]`** plangintzarekin): goiburu maskaratuko **SFT**, **RFT / STaR** (egiaztatzaile kalibratuarekin iragazitako lagin onenekin doitzea) eta aukerako **GRPO**.
+   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin), $K$ hautagai kalibratutako `src/bertso_eval.py` egiaztatzailearekin puntuatzen ditu (`syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua) eta onena hautatzen du. *(85M HPC emaitzak egiteke; lehen balidazio lokala 5M prototipoan egina).*
 
 ---
 

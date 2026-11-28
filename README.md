@@ -47,10 +47,10 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O and 1D norms) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
    - **Fair Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`) and `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`) compare both models in exact **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
 
-4. **Bertsolarismo — O(1) Guided Decoding & RLVR (`src/bertso_eval.py`, `src/bertso_decode.py`):**
+4. **Bertsolarismo (Phase 3 — Experimental Pipeline, Preliminary 5M Validation):**
    - The base prose model stays strictly blind to poetry.
-   - Phase 3 fine-tunes on structured Basque verses (public-domain Armiarma classics + BDB transcriptions with `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` turns, and automatic **Chain-of-Rhyme `[OINAK]`** planning) via masked-header **SFT** and **GRPO** (RLVR with deterministic syllable, phonetic rhyme, and *potto* verification).
-   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n`, scores $K$ candidate lines against Basque prosody rules, and commits only the best valid line.
+   - Phase 3 implements an experimental verse pipeline (public-domain Armiarma classics + BDB transcriptions with `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` turns, and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR** (rejection sampling fine-tuning via the calibrated verifier), and optional **GRPO** (once SFT/RFT pass-rate is high enough).
+   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines against calibrated Basque prosody rules (`src/bertso_eval.py`: optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban), and commits only the best valid line. *(85M HPC training results pending; preliminary validation completed on a 5M local prototype).*
 
 ---
 

@@ -43,6 +43,8 @@ def main() -> None:
     ap.add_argument("--egilea", default=None)
     ap.add_argument("--oinak", default=None,
                     help="optional comma-separated list of planned rhyme words")
+    ap.add_argument("--no-plan-oinak", dest="plan_oinak", action="store_false",
+                    help="skip model-generated [OINAK] Chain-of-Rhyme prefix")
     ap.add_argument("--candidates", type=int, default=8,
                     help="candidates per line (1 = unguided generation)")
     ap.add_argument("--temperature", type=float, default=0.85)
@@ -79,27 +81,35 @@ def main() -> None:
     oinak = ([w.strip() for w in args.oinak.split(",") if w.strip()]
              if args.oinak else None)
     prompt = build_bertso_prompt(
-        meter=args.meter, gaia=args.gaia, egilea=args.egilea, oinak=oinak)
+        meter=args.meter, gaia=args.gaia, egilea=args.egilea, oinak=oinak,
+        include_bertsoa_tag=not args.plan_oinak)
     res = generate_guided_bertso(
         model, prompt, meter=args.meter, num_candidates=args.candidates,
         temperature=args.temperature, top_p=args.top_p, oinak=oinak,
-        seed=args.seed, device=device)
+        plan_oinak=args.plan_oinak, seed=args.seed, device=device)
 
     if args.as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
 
     print(f"=== {res['meter']} | reward={res['reward']:.2f} | "
+          f"valid={res['is_valid_bertso']} | "
           f"exact_syllables={res['exact_syllables']}/{len(res['target_syllables'])} ===")
+    if res.get("planned_oinak"):
+        print(f"Planned [OINAK]: {res['planned_oinak']}")
     ev = res["eval"]
-    syls = ev["syllables"] if ev else []
+    ranges = ev["syllable_ranges"] if ev else []
     for i, ln in enumerate(res["lines"]):
-        got = syls[i] if i < len(syls) else 0
         tgt = res["target_syllables"][i]
-        mark = "OK" if got == tgt else f"{got}/{tgt}"
-        print(f"  {i+1}. [{mark:>4}] {ln}")
+        if i < len(ranges):
+            lo, hi = ranges[i]
+            mark = "OK" if lo <= tgt <= hi else f"{lo}-{hi}/{tgt}"
+        else:
+            mark = f"0/{tgt}"
+        print(f"  {i+1}. [{mark:>6}] {ln}")
     if ev:
-        print(f"Rhymes: {ev['rhyme_words']} | potto={ev['has_potto']} | poor_rhyme={ev['has_poor_rhyme']}")
+        print(f"Rhymes: {ev['rhyme_words']} | valid={ev['valid_rhyme']} | "
+              f"rich={ev['rich_rhyme']} | potto={ev['has_potto']}")
 
 
 if __name__ == "__main__":
