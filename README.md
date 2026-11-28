@@ -1,0 +1,168 @@
+# RETNET-EUS — Token-Free Byte-Level RetNet / GLA LLM for Basque
+
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
+[![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen.svg)](#verification--tests)
+
+> **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
+
+Experimental **byte-level (token-free)** language model for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)** and **Gated Linear Attention (GLA)** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline** and a downstream **Bertsolarismo** (improvised Basque verse) SFT + GRPO (RLVR) + O(1) guided decoding suite.
+
+---
+
+## Scientific Motivation & Measured Findings
+
+1. **Why Basque + Byte-Level?**
+   Basque is an agglutinative language with rich inflectional suffixes. Measuring tokenizer fertility on our deduplicated Basque training split shows that Basque is **not** inherently hard to compress — rather, **off-the-shelf multilingual tokenizers fragment it severely**:
+
+   | Tokenizer | Vocab | Bytes / token (Basque) | Loss vs. in-domain |
+   |---|---:|---:|---:|
+   | **In-domain BPE (ours, train-only)** | 32k | **4.92–5.00** | — |
+   | In-domain BPE English reference (wikitext-103) | 32k | 4.79 | — |
+   | `bloom-560m` (multilingual, trained on Basque OSCAR) | 250k | 4.39 | −11% |
+   | `xlm-roberta-base` (multilingual) | 250k | 3.95 | −20% |
+   | `gpt2` (English lower-bound reference) | 50k | 2.46 | −50% |
+
+   Operating directly on raw UTF-8 bytes eliminates tokenizer fragmentation by construction and exposes the sub-character phonetic/orthographic structure required for **syllable counting and rhyme** (Bertsolarismo).
+
+2. **Audited Deduplicated Corpus (6.134 GB net, 0.0018% dev/train leakage):**
+   - Multi-source Basque prose corpus (Wikipedia, literature, press, curated web crawls) filtered with calibrated fastText language ID (`lid.176`), bilingual stopword filtering, charset whitelisting, SHA-256 exact dedup with `BuildLock` (`fcntl.flock`), and global MinHash LSH near-dedup (`J >= 0.8`, 76,006 near-duplicate documents removed).
+   - Deterministic document-level split by SHA-256 hash (`corpus_train.bin` 5.82 GB / `corpus_dev.bin` 316 MB): dev↔train near-dup leakage reduced from 5.59% to **0.0018%**, with **0.000%** dev-internal near-duplicates.
+   - Streamed directly via `numpy.memmap` (`uint8`) — never loaded into RAM.
+
+3. **Architecture & Training Recipe (~85M scale):**
+
+   | Parameter | RetNet `fixed` | RetNet `gated` (GLA) | Baseline BPE Transformer |
+   |---|---:|---:|---:|
+   | `hidden_dim` ($D$) | 768 | 768 | 768 |
+   | `num_layers` ($L$) | 12 | 12 | 12 |
+   | `num_heads` ($h$) | 12 | 12 | 12 |
+   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 2048 |
+   | **Non-embedding params** | **84,964,608** | **85,075,344** | **84,953,856** |
+   | **Total params** | **85,173,504** | **85,284,240** | **109,529,856** (32k tied) |
+
+   - **Input (`BitLevelProjection`):** decomposes each `uint8` byte into 8 `fp32` bits -> `Linear(8, 2D, bias=False)` + SwiGLU (an optional `input_layer="embedding"` arm exists solely for paired A/B ablation).
+   - **Retention (`src/model.py`):** byte-calibrated multi-scale decay $\gamma_h = 1 - 2^{-7-h}$ (fast head half-life ≈ 88 bytes), per-head `GroupNorm` (`RMSNorm` in fp32, no bias), Swish output gate, `QK-Norm`, and optional **Gated Retention / GLA** (`--retention-mode gated`) with input-dependent decay initialized at $\gamma_h$. All four forms (**parallel**, **chunkwise**, **recurrent**, and **O(1) incremental `step_recurrent`**) are verified equivalent (`max_err < 1e-4`).
+   - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O and 1D norms) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
+   - **Fair Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`) and `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`) compare both models in exact **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
+
+4. **Bertsolarismo — O(1) Guided Decoding & RLVR (`src/bertso_eval.py`, `src/bertso_decode.py`):**
+   - The base prose model stays strictly blind to poetry.
+   - Phase 3 fine-tunes on structured Basque verses (public-domain Armiarma classics + BDB transcriptions with `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` turns, and automatic **Chain-of-Rhyme `[OINAK]`** planning) via masked-header **SFT** and **GRPO** (RLVR with deterministic syllable, phonetic rhyme, and *potto* verification).
+   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n`, scores $K$ candidate lines against Basque prosody rules, and commits only the best valid line.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    A["Basque Sources\n(Wiki, Books, Press, Crawls)"] --> B["Clean + LID + MinHash Dedup\n6.134 GB · 0.0018% leakage"]
+    B --> C["corpus_train.bin (5.82 GB)\ncorpus_dev.bin (316 MB)"]
+    C --> D["ByteDataset (memmap)\nuint8 [B, L]"]
+    D --> E["BitLevelProjection\n8 bits -> SwiGLU"]
+    E --> F["12x RetNet / GLA Blocks\nRoPE + QK-Norm + GroupNorm + Swish"]
+    F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
+    C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
+    F --> I["Phase 3: Bertsolarismo\nSFT [OINAK] + GRPO (RLVR)"]
+    I --> J["O(1) State-Cloning Decoder\n(~3.1 MB state · bertso_eval.py)"]
+```
+
+---
+
+## Quickstart
+
+### 1. Installation
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+```
+
+### 2. Verification & Tests (213 offline tests, no corpus or network needed)
+
+```bash
+.venv/bin/pytest tests/ -q
+```
+
+### 3. Local End-to-End Pipeline (consumer GPU, e.g., 4 GB VRAM)
+
+Requires a local `data/corpus/split/` and `data/bertsos_raw.jsonl`:
+
+```bash
+# Fast 1-2 min integration smoke (pretrain -> SFT -> GRPO -> O(1) guided decode)
+bash scripts/run_local_e2e.sh --quick
+
+# Real ~5.3M prototype run in one afternoon (~2-3 h on GTX 1650 4 GB)
+bash scripts/run_local_e2e.sh --afternoon
+```
+
+### 4. HPC Training Protocol (~85M scale)
+
+Run in strict order (each stage validates the next):
+
+```bash
+# 1. Overfit smoke gate (both input-layer arms)
+.venv/bin/python scripts/overfit_smoke.py --steps 50 --batch-size 4 --seq-len 2048
+.venv/bin/python scripts/overfit_smoke.py --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding
+
+# 2. Chunk-size MFU benchmark (pick fastest chunk; optionally add --compile or --use-fla)
+.venv/bin/python scripts/mfu_probe.py --chunks 64,256,512,1024 --batch-size 8 --seq-len 16384 --peak-tflops 155
+
+# 3. Paired A/B ablation (BitLevelProjection vs nn.Embedding, 2 seeds x 2000 steps)
+.venv/bin/python scripts/ab_input_layer.py --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096
+
+# 4. Main RetNet / GLA training run (2-3 epochs over corpus_train.bin)
+.venv/bin/python scripts/train.py --retention-mode fixed --optimizer muon --scheduler wsd \
+    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing
+
+# 5. Fair BPE Transformer baseline in parallel (same stratified corpus_dev.bin in bits/byte)
+.venv/bin/python scripts/train_bpe_tokenizer.py --mb 200 --vocab 32000
+.venv/bin/python scripts/train_bpe_baseline.py --max-steps 50000 --batch-size 8 \
+    --grad-accum 2 --gradient-checkpointing
+```
+
+---
+
+## Repository Layout
+
+```text
+├── README.md                    # Project overview (English)
+├── README.eu.md                 # Project overview (Basque / Euskara)
+├── LICENSE                      # GNU AGPL-3.0
+├── config.yaml                  # Corpus sources, calibrated thresholds & curriculum order
+├── requirements.txt             # AGPL-3.0-compatible Python dependencies
+├── .github/workflows/ci.yml     # Automated offline pytest CI (Python 3.12)
+├── src/
+│   ├── model.py                 # RetNet / GLA byte-level graph (4 equivalent modes + O(1) generate)
+│   ├── optim.py                 # Pure-PyTorch hybrid Muon + AdamW optimizer
+│   ├── train.py                 # Mixed-precision training loop, WSD/Cosine, z-loss, stratified dev eval
+│   ├── dataloader.py            # memmap ByteDataset, curriculum sampler & O(1) resume offset
+│   ├── evalstrat.py             # Deterministic stratified dev bits/byte evaluator
+│   ├── bpe_baseline.py          # Non-embedding-matched BPE Transformer + exact bpb evaluator
+│   ├── bertso_eval.py           # Deterministic Basque syllable, phonetic rhyme & potto engine
+│   ├── bertso_decode.py         # O(1) state-cloning line-guided bertso decoder & RLVR reward
+│   └── ...                      # Phase 1 extraction, validation, MinHash dedup & corpus packing
+├── scripts/
+│   ├── train.py                 # Base RetNet / GLA training CLI
+│   ├── train_bpe_tokenizer.py   # Train-only 32k ByteLevel BPE tokenizer
+│   ├── train_bpe_baseline.py    # Baseline BPE Transformer training CLI
+│   ├── overfit_smoke.py         # Fast overfit gate
+│   ├── mfu_probe.py             # Chunk-size throughput & MFU benchmark
+│   ├── ab_input_layer.py        # Paired bits vs. embedding A/B launcher
+│   ├── generate.py              # O(1) byte-by-byte prose generation CLI
+│   ├── finetune_bertsos.py      # Phase 3 SFT (masked header + [OINAK]) & GRPO (RLVR)
+│   ├── generate_bertso.py       # Phase 3 O(1) line-guided bertso generation CLI
+│   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
+│   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
+└── tests/                       # 213 offline pytest unit & regression tests
+```
+
+---
+
+## Data, Copyright & License
+
+- **Code License:** Licensed under the **GNU Affero General Public License v3.0 ([LICENSE](LICENSE))**. All dependencies are verified AGPL-3.0 compatible (MIT / Apache-2.0 / BSD).
+- **Corpus & Weights Disclaimer:** No scraped datasets, binary corpora (`data/`), or trained model checkpoints are included in this repository. Several Phase 1 sources (editorial books and press) carry third-party copyright and are intended strictly for **private, non-commercial research** — neither those corpora nor weights trained on them may be redistributed. For an open-weights reproduction, restrict training to openly licensed sources (`eu.wikipedia` CC-BY-SA-4.0, open-licensed EusCrawl subsets, and public-domain classic Armiarma authors).

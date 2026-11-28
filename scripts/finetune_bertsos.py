@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Phase 3 fine-tuning (Bertsolaritza): SFT (masked header + [OINAK]) and GRPO (RLVR).
+
+Modes:
+  - ``--mode sft``: supervised fine-tuning from a base RetNet checkpoint on
+    ``data/bertsos.bin`` (deterministic 90/10 split by document ``id`` with no
+    cross-stanza leakage). Masks the fixed header by default (``--mask-header``),
+    computing loss only over ``[OINAK]`` planning + ``[BERTSOA]``.
+  - ``--mode grpo``: RLVR alignment (DeepSeek-R1 style) from the SFT checkpoint
+    using :func:`src.bertso_decode.compute_bertso_reward` as a deterministic
+    verifier (exact meter + phonetic rhyme + zero potto) with KL penalty
+    against the frozen SFT model.
+
+SFT usage:
+    .venv/bin/python scripts/finetune_bertsos.py --mode sft \
+        --base-checkpoint data/checkpoints/final.pt --max-steps 300
+
+GRPO usage:
+    .venv/bin/python scripts/finetune_bertsos.py --mode grpo \
+        --sft-checkpoint data/checkpoints_bertso/bertso_sft.pt --max-steps 50
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import logging
+import math
+import random
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.bertso_decode import (  # noqa: E402
+    METER_PATTERNS,
+    build_bertso_prompt,
+    compute_bertso_reward,
+)
+from src.model import ModelConfig, RetNetModel, build_model  # noqa: E402
+from src.optim import build_muon_optimizer  # noqa: E402
+from src.train import (  # noqa: E402
+    CosineWithWarmup,
+    WSDWithWarmup,
+    _amp_ctx,
+    load_checkpoint,
+    save_checkpoint,
+    split_params_by_decay,
+)
+
+log = logging.getLogger(__name__)
+
+_MASK_MARKERS = (b"[OINAK:", b"[BERTSOA]\n")
+_DEFAULT_PROMPTS = [
+    ("zortziko_handia", "Negua iritsi da herrira eta kaleak hutsik daude."),
+    ("zortziko_handia", "Euskara da gure etxea eta etorkizuna."),
+    ("zortziko_txikia", "Goizean goiz esnatu zara lanera joateko gogorik gabe."),
+    ("zortziko_handia", "Lagun zahar batekin topo egin duzu plazan urte askoren ondoren."),
+]
+
+
+def load_bertso_units(bin_path: str | Path, manifest_path: str | Path
+                      ) -> tuple[list[bytes], list[bytes], list[tuple[str, str]]]:
+    """Loads units from ``bertsos.bin`` with a deterministic 90/10 split by ``id``."""
+    raw = Path(bin_path).read_bytes()
+    train_units: list[bytes] = []
+    dev_units: list[bytes] = []
+    prompts: list[tuple[str, str]] = []
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            start = int(rec["start_byte"])
+            blen = int(rec["byte_len"])
+            chunk = raw[start:start + blen]
+            if len(chunk) < 16:
+                continue
+            bid = str(rec.get("id", start))
+            is_dev = (zlib.crc32(bid.encode("utf-8")) % 10) == 0
+            if is_dev:
+                dev_units.append(chunk)
+            else:
+                train_units.append(chunk)
+                # Extract header up to [BERTSOA]\n for GRPO prompts
+                idx = chunk.find(b"[BERTSOA]\n")
+                if idx != -1:
+                    hdr = chunk[:idx + len(b"[BERTSOA]\n")].decode("utf-8", errors="ignore")
+                    neurria = str(rec.get("neurria", "")).lower()
+                    meter = ("zortziko_txikia" if "txikia" in neurria
+                             else "zortziko_handia")
+                    prompts.append((meter, hdr))
+
+    if not train_units:
+        raise ValueError(f"Sin unidades de entrenamiento en {manifest_path}")
+    if not dev_units:
+        dev_units = train_units[:max(1, len(train_units) // 10)]
+    return train_units, dev_units, prompts
+
+
+def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
+                   mask_header: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """Builds batch ``(x uint8 [B,L], y long [B,L])`` with ``-100`` on pad/header."""
+    B = len(indices)
+    x = torch.full((B, seq_len), 10, dtype=torch.uint8)       # pad '\n'
+    y = torch.full((B, seq_len), -100, dtype=torch.long)
+
+    for b, idx in enumerate(indices):
+        chunk = units[idx][:seq_len + 1]
+        n = len(chunk) - 1
+        if n <= 0:
+            continue
+        arr = list(chunk)
+        x[b, :n] = torch.tensor(arr[:-1], dtype=torch.uint8)
+        targets = torch.tensor(arr[1:], dtype=torch.long)
+        if mask_header:
+            mask_until = 0
+            for marker in _MASK_MARKERS:
+                pos = chunk.find(marker)
+                if pos != -1:
+                    # predict starting at [OINAK: or right after [BERTSOA]\n
+                    mask_until = pos if marker == b"[OINAK:" else pos + len(marker)
+                    break
+            if mask_until > 1:
+                targets[:min(n, mask_until - 1)] = -100
+        y[b, :n] = targets
+    return x, y
+
+
+@torch.no_grad()
+def eval_sft(model: RetNetModel, dev_units: list[bytes], seq_len: int,
+             batch_size: int, mask_header: bool, dtype: torch.dtype,
+             device: torch.device) -> dict:
+    was_training = model.training
+    model.eval()
+    try:
+        total_nll = 0.0
+        total_bytes = 0
+        for i in range(0, len(dev_units), batch_size):
+            idxs = list(range(i, min(i + batch_size, len(dev_units))))
+            x, y = make_sft_batch(dev_units, idxs, seq_len, mask_header)
+            x, y = x.to(device), y.to(device)
+            with _amp_ctx(device, dtype):
+                logits = model(x)
+                nll = F.cross_entropy(
+                    logits.reshape(-1, 256).float(), y.reshape(-1),
+                    ignore_index=-100, reduction="sum").item()
+            valid = int((y != -100).sum().item())
+            total_nll += nll
+            total_bytes += valid
+        avg = total_nll / max(1, total_bytes)
+        return {"loss": avg, "bpb": avg / math.log(2.0), "bytes": total_bytes}
+    finally:
+        model.train(was_training)
+
+
+def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
+    train_units, dev_units, _ = load_bertso_units(args.bertsos_bin, args.bertsos_manifest)
+    rng = random.Random(args.seed)
+
+    if args.optimizer == "muon":
+        opt = build_muon_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        opt = torch.optim.AdamW(
+            split_params_by_decay(model, args.weight_decay),
+            lr=args.lr, betas=(0.9, 0.95))
+    sched = (WSDWithWarmup(opt, args.lr, args.warmup_steps, args.max_steps, floor_lr=args.lr * 0.1)
+             if args.scheduler == "wsd"
+             else CosineWithWarmup(opt, args.lr, args.warmup_steps, args.max_steps, floor_lr=args.lr * 0.1))
+
+    before = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                      args.mask_header, args.dtype, device)
+    log.info("SFT start: dev_bpb=%.4f (train_units=%d, dev_units=%d)",
+             before["bpb"], len(train_units), len(dev_units))
+
+    t0 = time.monotonic()
+    for step in range(1, args.max_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        idxs = [rng.randrange(len(train_units)) for _ in range(args.batch_size)]
+        x, y = make_sft_batch(train_units, idxs, args.seq_len, args.mask_header)
+        x, y = x.to(device), y.to(device)
+        with _amp_ctx(device, args.dtype):
+            logits = model(x)
+            logits_f = logits.reshape(-1, 256).float()
+            ce = F.cross_entropy(logits_f, y.reshape(-1), ignore_index=-100)
+            loss = ce
+            if args.z_loss > 0.0:
+                valid_mask = y.reshape(-1) != -100
+                if valid_mask.any():
+                    z = torch.logsumexp(logits_f[valid_mask], dim=-1).square().mean()
+                    loss = ce + args.z_loss * z
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        opt.step()
+        sched.step()
+
+        if args.log_every and (step % args.log_every == 0 or step == 1):
+            log.info("SFT step %d/%d loss %.4f bpb %.4f lr %.2e",
+                     step, args.max_steps, ce.item(), ce.item() / math.log(2.0),
+                     sched.get_lr())
+        if args.eval_every and step % args.eval_every == 0:
+            ev = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                          args.mask_header, args.dtype, device)
+            log.info("SFT EVAL step %d: dev_bpb %.4f", step, ev["bpb"])
+
+    after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                     args.mask_header, args.dtype, device)
+    out_path = Path(args.out_dir) / "bertso_sft.pt"
+    save_checkpoint(out_path, model, opt, sched, args.max_steps)
+    log.info("SFT saved to %s | dev_bpb %.4f -> %.4f (%.1fs)",
+             out_path, before["bpb"], after["bpb"], time.monotonic() - t0)
+    return {
+        "mode": "sft",
+        "checkpoint": str(out_path),
+        "dev_bpb_before": before["bpb"],
+        "dev_bpb_after": after["bpb"],
+        "steps": args.max_steps,
+    }
+
+
+def _completion_logprobs(model: RetNetModel, seq_bytes: bytes,
+                         prompt_len: int, dtype: torch.dtype,
+                         device: torch.device) -> torch.Tensor:
+    """Per-byte log-probs over the completion slice ``[prompt_len:]``."""
+    arr = list(seq_bytes)
+    x = torch.tensor([arr[:-1]], dtype=torch.uint8, device=device)
+    y = torch.tensor(arr[1:], dtype=torch.long, device=device)
+    with _amp_ctx(device, dtype):
+        logits = model(x)[0].float()                        # [L-1, 256]
+    logp = F.log_softmax(logits, dim=-1)
+    tok_logp = logp.gather(-1, y.unsqueeze(-1)).squeeze(-1)  # [L-1]
+    start = max(0, prompt_len - 1)
+    return tok_logp[start:]
+
+
+def run_grpo(args, model: RetNetModel, device: torch.device) -> dict:
+    """GRPO / RLVR using ``compute_bertso_reward`` as a deterministic verifier."""
+    prompts_pool: list[tuple[str, str]] = []
+    if Path(args.bertsos_bin).exists() and Path(args.bertsos_manifest).exists():
+        _, _, loaded = load_bertso_units(args.bertsos_bin, args.bertsos_manifest)
+        prompts_pool.extend(loaded)
+    if not prompts_pool:
+        for meter, gaia in _DEFAULT_PROMPTS:
+            prompts_pool.append((meter, build_bertso_prompt(meter=meter, gaia=gaia)))
+
+    ref_model = copy.deepcopy(model).to(device).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(
+        split_params_by_decay(model, args.weight_decay),
+        lr=args.lr, betas=(0.9, 0.95))
+    sched = CosineWithWarmup(opt, args.lr, max(1, args.warmup_steps),
+                             args.max_steps, floor_lr=args.lr * 0.1)
+
+    rng = random.Random(args.seed)
+    reward_hist: list[float] = []
+    t0 = time.monotonic()
+
+    for step in range(1, args.max_steps + 1):
+        meter, prompt_str = rng.choice(prompts_pool)
+        prompt_bytes = prompt_str.encode("utf-8")
+
+        # 1. Group-G rollout in O(1) memory
+        completions: list[bytes] = []
+        rewards: list[float] = []
+        exact_syls: list[int] = []
+        pottos = 0
+        for g in range(args.group_size):
+            full = model.generate_bytes(
+                prompt_bytes,
+                max_new_bytes=args.max_gen_bytes,
+                temperature=args.temperature,
+                top_p=0.9,
+                seed=args.seed * 10000 + step * 100 + g,
+                device=device,
+            )
+            comp_bytes = full[len(prompt_bytes):]
+            # Truncate at <|endoftext|> if generated
+            eos_idx = comp_bytes.find(b"<|endoftext|>")
+            if eos_idx != -1:
+                comp_bytes = comp_bytes[:eos_idx]
+            if len(comp_bytes) < 2:
+                comp_bytes = b"\n\n"
+            comp_text = comp_bytes.decode("utf-8", errors="replace")
+            info = compute_bertso_reward(comp_text, meter=meter)
+            completions.append(prompt_bytes + comp_bytes)
+            rewards.append(info["reward"])
+            exact_syls.append(info["exact_syllables"])
+            pottos += int(info["has_potto"])
+
+        mean_r = sum(rewards) / len(rewards)
+        var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
+        std_r = math.sqrt(var_r)
+        advs = [(r - mean_r) / (std_r + 1e-6) for r in rewards]
+        reward_hist.append(mean_r)
+
+        # 2. GRPO gradient step + unbiased KL penalty against ref_model
+        opt.zero_grad(set_to_none=True)
+        model.train()
+        total_loss_val = 0.0
+        for seq_b, adv in zip(completions, advs):
+            if len(seq_b) <= len(prompt_bytes):
+                continue
+            logp = _completion_logprobs(model, seq_b, len(prompt_bytes), args.dtype, device)
+            with torch.no_grad():
+                ref_logp = _completion_logprobs(ref_model, seq_b, len(prompt_bytes), args.dtype, device)
+            ratio_log = ref_logp - logp
+            # Schulman non-negative KL estimator (DeepSeek-R1)
+            kl = (ratio_log.clamp(-10.0, 10.0).exp() - ratio_log - 1.0).mean()
+            pg = -(adv * logp.mean())
+            loss_g = (pg + args.beta_kl * kl) / len(completions)
+            loss_g.backward()
+            total_loss_val += loss_g.item()
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        opt.step()
+        sched.step()
+
+        if args.log_every and (step % args.log_every == 0 or step == 1):
+            log.info("GRPO step %d/%d reward=%.2f (std=%.2f) exact_syl=%.1f potto=%d/%d loss=%.4f",
+                     step, args.max_steps, mean_r, std_r,
+                     sum(exact_syls) / len(exact_syls), pottos, args.group_size,
+                     total_loss_val)
+
+    out_path = Path(args.out_dir) / "bertso_grpo.pt"
+    save_checkpoint(out_path, model, opt, sched, args.max_steps)
+    log.info("GRPO saved to %s | mean reward %.2f -> %.2f (%.1fs)",
+             out_path, reward_hist[0], reward_hist[-1], time.monotonic() - t0)
+    return {
+        "mode": "grpo",
+        "checkpoint": str(out_path),
+        "reward_first": reward_hist[0],
+        "reward_last": reward_hist[-1],
+        "steps": args.max_steps,
+    }
+
+
+def _parse_dtype(s: str) -> torch.dtype:
+    return {"bf16": torch.bfloat16, "float32": torch.float32,
+            "fp32": torch.float32}[s.lower()]
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mode", default="sft", choices=["sft", "grpo"])
+    ap.add_argument("--base-checkpoint", default=None,
+                    help="base model checkpoint (sft mode)")
+    ap.add_argument("--sft-checkpoint", default=None,
+                    help="SFT checkpoint (grpo mode)")
+    ap.add_argument("--from-scratch", action="store_true",
+                    help="allow running without a prior checkpoint (smoke tests only)")
+    ap.add_argument("--bertsos-bin", default="data/bertsos.bin")
+    ap.add_argument("--bertsos-manifest", default="data/bertsos_manifest.jsonl")
+    ap.add_argument("--out-dir", default="data/checkpoints_bertso")
+    # architecture
+    ap.add_argument("--hidden-dim", type=int, default=768)
+    ap.add_argument("--num-layers", type=int, default=12)
+    ap.add_argument("--num-heads", type=int, default=12)
+    ap.add_argument("--ffn-dim", type=int, default=1792)
+    ap.add_argument("--input-layer", default="bits", choices=["bits", "embedding"])
+    ap.add_argument("--retention-mode", default="fixed", choices=["fixed", "gated"])
+    ap.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
+    ap.add_argument("--chunk-size", type=int, default=128)
+    ap.add_argument("--gradient-checkpointing", action="store_true")
+    ap.add_argument("--dtype", type=_parse_dtype, default=torch.bfloat16)
+    # training
+    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--warmup-steps", type=int, default=20)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--weight-decay", type=float, default=0.05)
+    ap.add_argument("--z-loss", type=float, default=1e-4)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
+    ap.add_argument("--no-mask-header", dest="mask_header", action="store_false")
+    # GRPO
+    ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--max-gen-bytes", type=int, default=260)
+    ap.add_argument("--temperature", type=float, default=0.9)
+    ap.add_argument("--beta-kl", type=float, default=0.04)
+    # execution
+    ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cpu", action="store_true")
+    args = ap.parse_args()
+
+    ckpt_in = args.sft_checkpoint if args.mode == "grpo" else args.base_checkpoint
+    if not ckpt_in and not args.from_scratch:
+        ap.error("provide --base-checkpoint / --sft-checkpoint or --from-scratch for smoke")
+
+    torch.manual_seed(args.seed)
+    device = (torch.device("cpu") if args.cpu else
+              (torch.device("cuda") if torch.cuda.is_available()
+               else torch.device("cpu")))
+    cfg = ModelConfig(
+        hidden_dim=args.hidden_dim, num_layers=args.num_layers,
+        num_heads=args.num_heads, ffn_dim=args.ffn_dim,
+        max_seq_len=max(args.seq_len, args.max_gen_bytes + 256),
+        use_chunkwise=True, chunk_size=args.chunk_size,
+        input_layer=args.input_layer, retention_mode=args.retention_mode,
+        qk_norm=args.qk_norm)
+    model = build_model(cfg).to(device)
+    if args.gradient_checkpointing:
+        model.gradient_checkpointing = True
+    if ckpt_in:
+        ckpt = load_checkpoint(ckpt_in)
+        model.load_state_dict(ckpt["model"])
+        log.info("loaded weights from %s", ckpt_in)
+
+    res = run_grpo(args, model, device) if args.mode == "grpo" else run_sft(args, model, device)
+    log.info("Phase 3 summary: %s", json.dumps(res, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

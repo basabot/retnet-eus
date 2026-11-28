@@ -1,0 +1,94 @@
+# RETNET-EUS — Tokenik Gabeko Byte-Level RetNet / GLA Hizkuntza Eredua Euskaraz
+
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
+[![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+
+> **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
+
+**Euskararako** hutsetik PyTorch-en eraikitako **byte mailako (tokenik gabeko)** hizkuntza eredu esperimentala, **Multi-Scale Retention (RetNet)** eta **Gated Linear Attention (GLA)** arkitekturetan oinarritua — BPE tokenizatzailerik eta `nn.Embedding` taularik gabe eredu nagusian —, parekotasun justuko **BPE Transformer baseline** batekin eta **Bertsolaritzarako** (SFT + GRPO RLVR + O(1) dekodifikazio gidatua) fase osoarekin.
+
+---
+
+## Motibazio Zientifikoa eta Emaitza Neurtuak
+
+1. **Zergatik Euskara + Byte-Level?**
+   Euskara hizkuntza eranskaria (aglutinatzailea) da, deklinabide-atzizki aberatsekoa. Gure euskarazko train corpus deduplikatuan tokenizatzaileen emankortasuna neurtzean ikusi dugu euskara **ez dela berez konprimitzen zaila** — arazoa da **eskuragarri dauden tokenizatzaile eleaniztunek zatiketa handia eragiten dutela**:
+
+   | Tokenizatzailea | Hiztegia | Byte / token (Euskara) | Galera in-domain-ekiko |
+   |---|---:|---:|---:|
+   | **In-domain BPE (gurea, train soilik)** | 32k | **4,92–5,00** | — |
+   | In-domain BPE ingeles erreferentzia (wikitext-103) | 32k | 4,79 | — |
+   | `bloom-560m` (eleaniztuna, OSCAR euskara ikusia) | 250k | 4,39 | −%11 |
+   | `xlm-roberta-base` (eleaniztuna) | 250k | 3,95 | −%20 |
+   | `gpt2` (ingeleseko behe-muga erreferentzia) | 50k | 2,46 | −%50 |
+
+   Zuzenean UTF-8 byteekin lan egiteak tokenizatzaileen zatiketa ezabatzen du eraikuntzaz, eta **silaba-kontaketa eta errima fonetikoa** (bertsolaritza) bezalako zereginetarako egitura ortografikoa agerian uzten du.
+
+2. **Corpus Auditoriatua eta Deduplikatua (6,134 GB garbi, %0,0018ko filtrazioa):**
+   - Euskarazko prosa-corpus anitza (Wikipedia, literatura, prentsa, crawl-ak), kalibratutako `fastText` hizkuntza-identifikazioarekin (`lid.176`), elebitasun-iragazkiarekin, karaktere-zerrenda zuriarekin, SHA-256 deduplikazio zehatzarekin (`BuildLock`) eta MinHash LSH deduplikazio globalarekin (`J >= 0.8`, 76.006 dokumentu ia-bikoiztu kenduta).
+   - Dokumentu mailako train/dev banaketa determinista SHA-256 hash bidez (`corpus_train.bin` 5,82 GB / `corpus_dev.bin` 316 MB): dev↔train filtrazioa %5,59tik **%0,0018ra** jaitsia, eta **%0,000** dev barneko ia-bikoiztu.
+   - `numpy.memmap` bidez irakurria (`uint8`), RAMean inoiz osorik kargatu gabe.
+
+3. **Arkitektura eta Entrenamendua (~85M eskala):**
+
+   | Parametroa | RetNet `fixed` | RetNet `gated` (GLA) | Baseline BPE Transformer |
+   |---|---:|---:|---:|
+   | `hidden_dim` ($D$) | 768 | 768 | 768 |
+   | `num_layers` ($L$) | 12 | 12 | 12 |
+   | `num_heads` ($h$) | 12 | 12 | 12 |
+   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 2048 |
+   | **Embedding gabeko parametroak** | **84.964.608** | **85.075.344** | **84.953.856** |
+   | **Parametroak guztira** | **85.173.504** | **85.284.240** | **109.529.856** (32k tied) |
+
+   - **Sarrera (`BitLevelProjection`):** `uint8` byte bakoitza 8 bitetan (`fp32`) deskonposatzen du -> `Linear(8, 2D, bias=False)` + SwiGLU (`input_layer="embedding"` adarra A/B ablazio kontrolerako soilik).
+   - **Retentzioa (`src/model.py`):** byte mailan kalibratutako $\gamma_h = 1 - 2^{-7-h}$ jaitsiera (buru azkarra ≈ 88 byte), buru bakoitzeko `GroupNorm` (`RMSNorm` fp32), Swish irteera-atea, `QK-Norm`, eta aukerako **Gated Retention / GLA** (`--retention-mode gated`) datuen araberako jaitsierarekin. Lau formak (**paraleloa**, **chunkwise**, **errekurrentea** eta **O(1) inkrementala `step_recurrent`**) matematikoki baliokideak dira (`max_err < 1e-4`).
+   - **Zehaztasuna eta Optimizazioa:** `fp32` master pisuak + `autocast(bf16)`, `fp32` egoera errekurrentea `s`, RoPE, `z-loss`, **Muon hibridoa** (`src/optim.py`) edo `AdamW`, **WSD** (*Warmup-Stable-Decay*) edo `Cosine`, `--compile` eta Triton `flash-linear-attention` (`--use-fla`) konexio aukerakoa.
+   - **Ebaluazio Justua:** `StratifiedDevEvaluator` eta `StratifiedBPEDevEvaluator` moduluak eredu biak **`bits/byte`** metrika zehatz berdinean konparatzen dituzte `corpus_dev.bin` leiho estratifikatu berdinetan.
+
+4. **Bertsolaritza (3. Fasea — O(1) Dekodifikazio Gidatua eta RLVR):**
+   - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
+   - 3. fasean bertso egituratuetan doitzen da (Armiarmako klasikoak jabari publikoan + BDB transkripzioak `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` eta **`[OINAK]`** *Chain-of-Rhyme* plangintzarekin), goiburu maskaratuko **SFT** eta **GRPO** (RLVR) bidez.
+   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du, $K$ bertso-lerro hautagai sortzen ditu eta `src/bertso_eval.py` egiaztatzaile deterministarekin (silabak, `p/b`/`t/d`/`k/g`/txistukari errima fonetikoa eta *potto* debekua) onena hautatzen du.
+
+---
+
+## Hasiera Azkarra
+
+### 1. Instalazioa
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+```
+
+### 2. Egiaztapena eta Testak (213 test offline, sarerik eta corpusik gabe)
+
+```bash
+.venv/bin/pytest tests/ -q
+```
+
+### 3. Proba Osoa Lokalean (kontsumoko GPU batean, adib. 4 GB VRAM)
+
+`data/corpus/split/` eta `data/bertsos_raw.jsonl` lokalean izanda:
+
+```bash
+# 1-2 minutuko integrazio-proba azkarra (pretrain -> SFT -> GRPO -> O(1) dekodifikazio gidatua)
+bash scripts/run_local_e2e.sh --quick
+
+# ~5,3M prototipo erreala arratsalde batean (~2-3 ordu GTX 1650 4 GB batean)
+bash scripts/run_local_e2e.sh --afternoon
+```
+
+### 4. HPC Entrenamendu Sekuentzia (~85M)
+
+Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py`).
+
+---
+
+## Datuak, Egile-Eskubideak eta Lizentzia
+
+- **Kodearen Lizentzia:** **GNU Affero General Public License v3.0 ([LICENSE](LICENSE))**. Python mendekotasun guztiak AGPL-3.0 bateragarriak dira (MIT / Apache-2.0 / BSD).
+- **Corpus eta Pisuen Oharra:** Biltegi honek ez du datasetik, corpus binariorik (`data/`) edo entrenatutako pisurik barne hartzen. 1. faseko iturri batzuek (liburuak eta prentsa) hirugarrenen egile-eskubideak dituzte eta **ikerketa pribaturako soilik** erabiltzen dira — ezin dira banatu ez corpus horiek ez haietan entrenatutako pisuak. Pisu irekiak argitaratzeko, erabili iturri irekiak soilik (`eu.wikipedia` CC-BY-SA-4.0, EusCrawl CC azpimultzoa eta jabari publikoko Armiarmako bertsolari klasikoak).

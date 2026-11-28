@@ -1,0 +1,242 @@
+# ============================================================
+# RETNET-EUS — Phase 1 Configuration (corpus pipeline)
+# All paths are relative to the repository root.
+# ============================================================
+
+politeness:
+  delay_s: 1.0                # minimum delay between requests to the same domain
+  timeout_s: 10
+  retries: 3
+  max_pages_per_domain: 2000
+  max_depth: 3                # BFS depth from the seed URL
+  user_agent: "retnet-eus-crawler/0.1 (+contacto local)"
+
+validation:
+  min_words: 300              # minimum continuous words per document
+  fasttext_prob: 0.95         # required p(__label__eu) threshold
+  fasttext_model: data/models/lid.176.bin
+  bilingual_stopword_ratio: 0.05  # maximum es/en stopword density
+
+corpus:
+  bin: data/corpus/corpus.bin
+  manifest: data/manifest.jsonl
+  state: data/state.json
+  dedup: data/dedup.jsonl     # persistent SHA-256 hashes (resume-safe)
+  raw_tmp: data/raw/tmp       # in-flight temporary files: delete after extraction
+  checkpoint_every: 25        # processed documents between state saves
+
+sources:
+  # --- Wiki sources via Action API (clean plain text, no HTML) ---
+  # ns0 active since 2026-08-17 (Txikipedia yields ~20% due to short articles).
+  wiki_api:
+    - name: txikipedia
+      api_url: https://eu.wikipedia.org/w/api.php
+      namespace: 104            # Txikipedia (verified 2026-08-17)
+      license: CC-BY-SA-4.0
+      # Minimum 150 words for wiki articles (eu.wiki median = 82 words)
+      validation:
+        min_words: 150
+    - name: euwikipedia
+      api_url: https://eu.wikipedia.org/w/api.php
+      namespace: 0              # full articles — main volume source
+      license: CC-BY-SA-4.0
+      validation:
+        min_words: 150
+
+  # --- Generic HTML sources (BFS frontier crawler) ---
+  # Provisional — validate with a yield probe before using in a real build
+  html:
+    - name: ikasbil
+      # provisional — validate with a yield probe
+      seed: https://ikasbil.eus/
+      license: desconocida
+    - name: hezkuntza-euskadi
+      # provisional — validate with a yield probe
+      seed: https://heitza.hezkuntza.eus/
+      license: desconocida
+    - name: educacion-navarra
+      # provisional — validate with a yield probe
+      seed: https://www.educacion.navarra.es/
+      license: desconocida
+
+  # --- Downloadable file sources (EPUB preferred over PDF) ---
+  # Publisher-copyrighted books are for private research only;
+  # manifest.jsonl records URL, publisher, license, and hash.
+  # Neither the corpus nor weights are redistributed.
+  booktegi:
+    - name: booktegi
+      # 461 book records via liburuak sitemap; direct .epub/.pdf links
+      license: copyright editorial — investigación privada
+      # Literary register calibrates lid.176 around 0.85-0.93
+      validation:
+        fasttext_prob: 0.85
+
+  susa:
+    - name: susa
+      # full catalog at /ebook/ (421 epub + 229 pdf); poetry excluded
+      license: copyright editorial — investigación privada
+      validation:
+        fasttext_prob: 0.85
+
+  # --- Armiarma: narrative section of the hub only (ipuina.eus) ---
+  # Excluded: basquepoetry (poetry), ekarriak, kritikak, antzerti (theater),
+  # emailuok. See src/filesources.py docstring.
+  ipuina:
+    - name: ipuina
+      license: copyright editorial — investigación privada
+
+  # --- Basque press and magazines ---
+  # Mixed register allowed; strict politeness enforced.
+  # fastText: journalistic register calibrates at 0.91-0.95 (measured on Berria:
+  # kultura 0.911-0.953) -> override 0.85, matching books and wiki.
+  # Excluded: ikasbil (unreachable), ueu (React without sitemap). Argia included (delay 20s).
+  # Live-verified 2026-08-17: structures and encoding per source.
+  prensa:
+    - name: berria
+      license: copyright editorial — investigación privada
+      mode: sitemap
+      index_urls: [https://www.berria.eus/sitemap.xml]
+      index_filter: 102_berria          # monthly article sitemaps (282)
+      entry_filter: '\.html$'           # discards tags and static pages
+      # Measured 2026-08-17 (4 sitemaps, 8212 URLs; median words over 4 articles
+      # per section): kultura 533w, mendia 562w, lurraldeak 478w,
+      # komunikazioa 318w, ekonomia 225w, euskal-herria 162w, mundua 102w,
+      # iritzia 105w, kirola 78w, bizigiro 19w, sailkatu-gabea 19w.
+      # Noisy sections (scores/agenda/wire briefs) are excluded; the validator
+      # filters the rest (min_words 300).
+      section_exclude: '^(kirola|bizigiro|sailkatu-gabea|eduki-babestua)'
+      validation:
+        fasttext_prob: 0.85   # journalistic register calibrates at 0.91-0.95
+    - name: argia
+      license: copyright editorial — investigación privada
+      mode: argia_hemeroteka
+      base_url: https://www.argia.eus
+      # Digital archive 2002-2026 (~1,280 issues, ~65k articles).
+      # At Crawl-delay 20s (required by Argia) a full crawl takes ~15 days;
+      # default covers only the last 3 years (~7-8k articles, ~1.8 days).
+      # Expand years (e.g. range(2002, 2027)) for more volume.
+      years: [2024, 2025, 2026]
+      delay_s: 20                       # Argia Crawl-delay (must respect)
+      # Argia Disallow paths (defensive, though actual articles live under
+      # /argia-astekaria/NNNN/<slug> and do not overlap)
+      section_exclude: '^(azala|komunitatea|bilaketa|multimedia|aurrebista|adserver|interaktiboak|argia-astekaria-z|albistea-z)'
+      validation:
+        fasttext_prob: 0.85   # journalistic register calibrates at 0.91-0.95
+    - name: gara
+      license: copyright editorial — investigación privada
+      mode: gara_days
+      index_urls: [https://www.naiz.eus/sitemap_gara.xml]
+      html_encoding: iso-8859-1         # historical archive is not UTF-8
+    - name: orain
+      license: copyright editorial — investigación privada
+      mode: sections
+      base_url: https://orain.eus
+      sections:
+        - /eu/aktualitatea/ekonomia/
+        - /eu/aktualitatea/gizartea/
+        - /eu/aktualitatea/mundua/
+        - /eu/aktualitatea/kultura/
+        - /eu/aktualitatea/kirolak/
+    - name: zuzeu
+      license: copyright editorial — investigación privada
+      mode: sitemap
+      index_urls: [https://zuzeu.eus/post-sitemap.xml]
+      entry_filter: 'zuzeu\.eus/[a-z]'  # excludes site root
+    - name: jakin
+      license: copyright editorial — investigación privada
+      mode: sitemap
+      index_urls: [https://jakin.eus/post-sitemap.xml]
+      entry_filter: 'jakin\.eus/[a-z]'
+    - name: zientzia
+      license: copyright editorial — investigación privada
+      mode: rss
+      feed_urls: [https://zientzia.eus/feed/]
+
+  # --- eu.wikipedia dump (replaces Action API for bulk ingestion) ---
+  # Single full XML download; see scripts/build_wikidump.py.
+  wikidump:
+    - name: euwiki-dump
+      dump_url: https://dumps.wikimedia.org/euwiki/latest/euwiki-latest-pages-articles.xml.bz2
+      license: CC-BY-SA-4.0
+      # Minimum 150 words (eu.wiki median = 82).
+      # fastText 0.85 for encyclopedic register — lid.176 calibrates at 0.85-0.93
+      # just like literary text (measured on 483k ns0 pages: 94.1% pass at 0.85
+      # vs 39.1% at 0.95). Mandatory __label__eu and bilingual stopword check stay intact.
+      validation:
+        min_words: 150
+        fasttext_prob: 0.85
+      done: data/corpus/wikidump_done.jsonl
+
+  # --- OSCAR-eu: Basque Common Crawl ---
+  # Requires HF_TOKEN (gated research dataset). See scripts/build_oscar.py.
+  oscar:
+    - name: oscar-eu
+      dataset: oscar-corpus/OSCAR-2301
+      config: eu
+      license: OSCAR 2301 (investigación)
+      validation:
+        min_words: 150
+      done: data/corpus/oscar_done.jsonl
+
+  # --- EusCrawl v1 free (pre-cleaned): 33 Basque websites in a bz2 tarball ---
+  # JSONL (~2.1 GB uncompressed) with plain_text/text, license, url, lang, id.
+  # Pre-cleaned: skips raw scraping min_words=300 -> override 30.
+  # fastText is skipped by default (records declare lang=eu; saves ~50 CPU hours);
+  # pass --fasttext to force it. See scripts/build_euscrawl.py.
+  euscrawl:
+    - name: euscrawl
+      tarball: data/raw/euscrawl-v1-free-jsonl.tar.bz2
+      license: EusCrawl v1 free (mixed; licencia real del registro en manifest)
+      validation:
+        min_words: 30
+        fasttext_prob: 0.85
+      done: data/corpus/euscrawl_done.jsonl
+
+  # --- CulturaX eu (pre-cleaned, HF gated): filtered mC4 + OSCAR ---
+  # Record fields: text, timestamp, url, source (no id -> resume by url).
+  # Pre-cleaned: override min_words=30. No per-record lang field -> always runs
+  # fastText. Requires HF_TOKEN. See scripts/build_culturax.py.
+  culturax:
+    - name: culturax-eu
+      dataset: uonlp/CulturaX
+      config: eu
+      license: CulturaX (CC/mixed)
+      validation:
+        min_words: 30
+        fasttext_prob: 0.85
+      done: data/corpus/culturax_done.jsonl
+
+  # --- ADDI (UPV/EHU, DSpace 6): academic theses and articles ---
+  # Sitemap has ~53k handles, but ~38% are live (stale sitemap) and ~6% of live
+  # records are in Basque (sample: 1 eu / 11 spa / 5 eng) -> low yield
+  # (~50-100 MB max). Disabled by default; fallback only if OSCAR fails.
+  # Metadata language filter: only Basque (eu/eus/baq) downloads the PDF.
+  # Academic register calibrates like encyclopedic text -> fastText 0.85.
+  addi:
+    - name: addi
+      license: UPV/EHU ADDI (open access)
+      validation:
+        min_words: 300
+        fasttext_prob: 0.85
+
+# --- Curriculum order ----------------------------------------------------
+# Complex sources (longer syntax) first, simpler sources last: the corpus
+# ends with the most linear texts, seen by AdamW in the final iterations of
+# each epoch. Per-epoch fine reweighting is handled by the Phase 2 dataloader
+# (this list only defines the source planning order).
+curriculum_order:
+  - oscar-eu          # mixed web (dedicated script)
+  - culturax-eu       # pre-cleaned mixed web (dedicated script)
+  - euscrawl          # pre-cleaned mixed web (dedicated script)
+  - euwiki-dump       # encyclopedic (dedicated script)
+  - euwikipedia
+  - berria
+  - gara
+  - orain
+  - zuzeu
+  - jakin
+  - zientzia
+  - booktegi
+  - susa
+  - ipuina
+  - txikipedia        # simple — last in the build_corpus plan

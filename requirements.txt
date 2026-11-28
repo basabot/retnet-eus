@@ -1,0 +1,19 @@
+# Core (Phase 2 & Phase 3 — model, training, BPE baseline, and inference)
+# All dependencies verified AGPL-3.0 compatible (MIT/Apache-2.0/BSD).
+torch>=2.2,<3.0
+numpy==2.5.2
+tokenizers>=0.20
+
+# Phase 1 — corpus pipeline, extraction, and validation
+requests==2.34.2
+beautifulsoup4==4.15.0
+lxml==5.4.0
+PyYAML==6.0.3
+fasttext-predict==0.9.2.4
+pdfminer.six==20260107
+
+# Tests
+pytest==8.4.2
+
+# Optional HPC acceleration (uncomment on Ampere/Hopper nodes; MIT license):
+# flash-linear-attention
