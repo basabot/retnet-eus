@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-221%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -64,7 +64,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (213 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (221 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -91,4 +91,5 @@ Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) 
 ## Datuak, Egile-Eskubideak eta Lizentzia
 
 - **Kodearen Lizentzia:** **GNU Affero General Public License v3.0 ([LICENSE](LICENSE))**. Python mendekotasun guztiak AGPL-3.0 bateragarriak dira (MIT / Apache-2.0 / BSD).
-- **Corpus eta Pisuen Oharra:** Biltegi honek ez du datasetik, corpus binariorik (`data/`) edo entrenatutako pisurik barne hartzen. 1. faseko iturri batzuek (liburuak eta prentsa) hirugarrenen egile-eskubideak dituzte eta **ikerketa pribaturako soilik** erabiltzen dira — ezin dira banatu ez corpus horiek ez haietan entrenatutako pisuak. Pisu irekiak argitaratzeko, erabili iturri irekiak soilik (`eu.wikipedia` CC-BY-SA-4.0, EusCrawl CC azpimultzoa eta jabari publikoko Armiarmako bertsolari klasikoak).
+- **Pisu Irekietarako Oinarrizko Corpusa (`scripts/build_latxa.py`):** Pisuak libreki banatu ahal izateko (Hugging Face barne), erabili `scripts/build_latxa.py`: [`HiTZ/latxa-corpus-v2`](https://huggingface.co/datasets/HiTZ/latxa-corpus-v2) streaming bidez jaisten du lizentzia irekien iragazki zorrotzarekin (CC-BY, CC-BY-SA, CC0, Jabari Publikoa eta Eusko Legebiltzarreko aktak — `NC`, `ND`, lizentziarik gabeko dokumentuak eta bertsolaritza/poesia domeinuak kanpoan utzita).
+- **1. eta 3. Faseetako Egile-Eskubideen Oharra:** Biltegi honek ez du datasetik, corpus binariorik (`data/`) edo entrenatutako pisurik barne hartzen. 1. faseko prentsa/liburu iturri batzuk ikerketa pribatu eta ez-komertzialerako soilik dira. Era berean, 3. faseko **BDB (`bdb.bertsozale.eus`)** transkripzioak Bertsozale Elkartearen *lege-oharraren* menpe daude: **erabilera pertsonal, pribatu eta irabazi-asmorik gabeko ikerketa/hezkuntzarako soilik** dira (iturria aipatuz), eta ezin dira birbanatu ezta pisu eratorririk argitaratu Xenpelar Dokumentazio Zentroaren idatzizko baimenik gabe (`xenpelar@bertsozale.eus`). Libreki banatu daitezkeen 3. faseko ereduetarako, erabili jabari publikoko bertsolari klasikoak soilik (Armiarma).

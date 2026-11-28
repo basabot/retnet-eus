@@ -107,13 +107,18 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
             text = str(data["testua"]).strip()
             units: list[tuple[str, list[str], list[str], str | None]] = []
             if per_stanza:
+                pending_txanda: str | None = None
                 for st in split_stanzas(text):
-                    txanda = None
+                    txanda = pending_txanda
+                    pending_txanda = None
                     body_lines = list(st)
                     if (body_lines and body_lines[0].startswith("[TXANDA: ")
                             and body_lines[0].endswith("]")):
                         txanda = body_lines[0][len("[TXANDA: "):-1].strip()
                         body_lines = body_lines[1:]
+                        if not body_lines:
+                            pending_txanda = txanda
+                            continue
                     if len(body_lines) < 4:
                         continue
                     oinak = extract_rhyme_words(body_lines, even_only=True) if include_oinak else []

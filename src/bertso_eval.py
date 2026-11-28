@@ -34,23 +34,40 @@ __all__ = [
     "score_bertso",
 ]
 
-METER_PATTERNS: dict[str, list[int]] = {
-    "zortziko_handia": [10, 8, 10, 8, 10, 8, 10, 8],
-    "zortziko_txikia": [7, 6, 7, 6, 7, 6, 7, 6],
-    "hamarreko_handia": [10, 8, 10, 8, 10, 8, 10, 8, 10, 8],
-    "hamarreko_txikia": [7, 6, 7, 6, 7, 6, 7, 6, 7, 6],
-    "kopla_handia": [10, 8, 10, 8],
-    "kopla_txikia": [7, 6, 7, 6],
-}
+_METER_FAMILIES: tuple[tuple[str, str, int], ...] = (
+    ("kopla", "bi puntuko", 4),
+    ("zortziko", "lau puntuko", 8),
+    ("hamarreko", "bost puntuko", 10),
+    ("hamabiko", "sei puntuko", 12),
+    ("hamalauko", "zazpi puntuko", 14),
+    ("hamaseiko", "zortzi puntuko", 16),
+)
 
-METER_DISPLAY: dict[str, str] = {
-    "zortziko_handia": "Zortziko handia (hg) / Lau puntuko handia (ip)",
-    "zortziko_txikia": "Zortziko txikia (hg) / Lau puntuko txikia (ip)",
-    "hamarreko_handia": "Hamarreko handia (hg) / Bost puntuko handia (ip)",
-    "hamarreko_txikia": "Hamarreko txikia (hg) / Bost puntuko txikia (ip)",
-    "kopla_handia": "Kopla handia",
-    "kopla_txikia": "Kopla txikia",
-}
+
+def _build_meter_tables() -> tuple[dict[str, list[int]], dict[str, str]]:
+    patterns: dict[str, list[int]] = {}
+    display: dict[str, str] = {}
+    for hg_name, ip_name, n_lines in _METER_FAMILIES:
+        pairs = n_lines // 2
+        patterns[f"{hg_name}_handia"] = [10, 8] * pairs
+        patterns[f"{hg_name}_txikia"] = [7, 6] * pairs
+        if n_lines == 4:
+            display[f"{hg_name}_handia"] = "Kopla handia"
+            display[f"{hg_name}_txikia"] = "Kopla txikia"
+        else:
+            hg_cap = hg_name.capitalize()
+            ip_cap = ip_name.capitalize()
+            display[f"{hg_name}_handia"] = f"{hg_cap} handia (hg) / {ip_cap} handia (ip)"
+            display[f"{hg_name}_txikia"] = f"{hg_cap} txikia (hg) / {ip_cap} txikia (ip)"
+            patterns[f"{hg_name}_berdina"] = [8] * n_lines
+            display[f"{hg_name}_berdina"] = (
+                f"{hg_cap} berdina, {pairs} puntuz eta 8 silabaz (hg) / "
+                f"{ip_cap} berdina 16 silabaz (ip)"
+            )
+    return patterns, display
+
+
+METER_PATTERNS, METER_DISPLAY = _build_meter_tables()
 
 _YEAR_RE = re.compile(r"^\d{4}$")
 _STRICT_DIPH_RE = re.compile(r"ai|ei|oi|ui|au|eu")
@@ -273,18 +290,14 @@ def normalize_meter_name(raw_neurria: str | None) -> str | None:
     s = raw_neurria.lower().strip()
     if s in METER_PATTERNS:
         return s
-    if "zortziko handi" in s or "lau puntuko handi" in s:
-        return "zortziko_handia"
-    if "zortziko txiki" in s or "lau puntuko txiki" in s:
-        return "zortziko_txikia"
-    if "hamarreko handi" in s or "bost puntuko handi" in s:
-        return "hamarreko_handia"
-    if "hamarreko txiki" in s or "bost puntuko txiki" in s:
-        return "hamarreko_txikia"
-    if "kopla handi" in s:
-        return "kopla_handia"
-    if "kopla txiki" in s:
-        return "kopla_txikia"
+    for hg_name, ip_name, n_lines in _METER_FAMILIES:
+        if hg_name in s or (n_lines >= 8 and ip_name in s):
+            if "handi" in s:
+                return f"{hg_name}_handia"
+            if "txiki" in s:
+                return f"{hg_name}_txikia"
+            if n_lines >= 8 and "berdin" in s and ("8 silab" in s or "16 silab" in s or "silab" not in s):
+                return f"{hg_name}_berdina"
     return None
 
 

@@ -25,27 +25,106 @@ SITEMAP_URL = "https://bdb.bertsozale.eus/web/sitemap/view/bertso"
 OUT_FILE = "data/bertsos_raw.jsonl"
 DONE_FILE = "data/bertsos_bdb_done.txt"
 _META_MARKERS = ("Neurria:", "Kokapena:", "XDZ - Xenpelar")
-_SPEAKER_LINE_RE = re.compile(r"^[A-ZÁÉÍÓÚÑ][a-zA-ZáéíóúñÁÉÍÓÚÑ'\-]{2,20}$")
+_BIS_RE = re.compile(r"\s*\(bis\)\s*$", re.IGNORECASE)
+_CAP_WORD = r"[A-ZÁÉÍÓÚÑ][a-zA-ZáéíóúñÁÉÍÓÚÑ'\-]{1,22}"
+# Standalone speaker with colon: "Gaztelurrutia:", "I. Zelaia:", "Sustrai Colina:"
+_SPEAKER_COLON_RE = re.compile(
+    rf"^((?:[A-ZÁÉÍÓÚÑ]\.\s*)?{_CAP_WORD}(?:\s+{_CAP_WORD})?)\s*:$"
+)
+# Standalone initial + surname without colon: "A. Arzallus"
+_SPEAKER_INIT_RE = re.compile(rf"^([A-ZÁÉÍÓÚÑ]\.\s+{_CAP_WORD})$")
+# Standalone single capitalized word: "Lizaso"
+_SPEAKER_SINGLE_RE = re.compile(r"^([A-ZÁÉÍÓÚÑ][a-zA-ZáéíóúñÁÉÍÓÚÑ'\-]{2,20})$")
+# Inline speaker prefix: "S. Jauregi: Ederrik baldin bada" or "Egaña: Urgul..."
+_SPEAKER_INLINE_INIT_RE = re.compile(rf"^([A-ZÁÉÍÓÚÑ]\.\s+{_CAP_WORD}):\s+(.+)$")
+_SPEAKER_INLINE_WORD_RE = re.compile(rf"^({_CAP_WORD}):\s+(.+)$")
+
+
+def _author_tokens(author_field: str) -> set[str]:
+    return {t.lower() for t in re.findall(r"[A-Za-zÁÉÍÓÚÑáéíóúñ'\-]{3,}", author_field or "")}
+
+
+def _next_non_empty(lines: list[str], start: int) -> str:
+    for j in range(start, len(lines)):
+        if lines[j]:
+            return lines[j]
+    return ""
 
 
 def _annotate_speaker_turns(lines: list[str], author_field: str) -> list[str]:
-    """Detects bertsolari turn lines in ofizioka dialogs and normalizes them to [TXANDA: X].
+    """Detect bertsolari turn markers in BDB transcriptions and normalize to [TXANDA: X].
 
-    Only triggers when multiple bertsolaris appear in ``author_field`` (e.g.,
-    'Gregorio Larrañaga "Mañukorta", Sebastian Lizaso') and an isolated single
-    capitalized word line precedes a block of verses.
+    Handles real BDB conventions observed in the wild:
+      - Standalone name with colon: ``Gaztelurrutia:``, ``I. Zelaia:``, ``J. Uria:``
+      - Standalone initial + surname: ``A. Arzallus``
+      - Standalone single name in multi-author sessions: ``Lizaso``
+      - Inline speaker prefix on verse 1: ``S. Jauregi: Ederrik...`` / ``Egaña: Urgul...``
+
+    Always places a blank line BEFORE ``[TXANDA: X]`` and skips any blank lines
+    immediately AFTER ``[TXANDA: X]`` so ``split_stanzas`` keeps the tag attached
+    as line 0 of the following stanza (consumed by ``pack_bertsos.py``).
     """
-    if "," not in author_field:
-        return lines
+    author_toks = _author_tokens(author_field)
+    multi_author = "," in (author_field or "")
+    # Pre-scan: if any line clearly uses "Name:" speaker prefix, single-word
+    # "Name: verse" lines in the same record are also treated as speaker turns.
+    has_speaker_colons = any(
+        _SPEAKER_COLON_RE.match(ln) or _SPEAKER_INLINE_INIT_RE.match(ln)
+        for ln in lines if ln
+    )
+
     out: list[str] = []
+    skip_blank = False
+
+    def _emit_txanda(name: str) -> None:
+        nonlocal skip_blank
+        if out and out[-1] != "":
+            out.append("")
+        out.append(f"[TXANDA: {name.strip()}]")
+        skip_blank = True
+
     for i, ln in enumerate(lines):
-        if (ln and _SPEAKER_LINE_RE.match(ln)
-                and i + 1 < len(lines) and len(lines[i + 1].split()) >= 2):
+        if not ln:
+            if skip_blank:
+                continue
             if out and out[-1] != "":
                 out.append("")
-            out.append(f"[TXANDA: {ln}]")
-        else:
-            out.append(ln)
+            continue
+
+        m_col = _SPEAKER_COLON_RE.match(ln)
+        if m_col:
+            _emit_txanda(m_col.group(1))
+            continue
+
+        m_init = _SPEAKER_INIT_RE.match(ln)
+        if m_init and len(_next_non_empty(lines, i + 1).split()) >= 2:
+            _emit_txanda(m_init.group(1))
+            continue
+
+        m_in_init = _SPEAKER_INLINE_INIT_RE.match(ln)
+        if m_in_init:
+            _emit_txanda(m_in_init.group(1))
+            out.append(m_in_init.group(2).strip())
+            skip_blank = False
+            continue
+
+        m_in_word = _SPEAKER_INLINE_WORD_RE.match(ln)
+        if m_in_word:
+            cand = m_in_word.group(1)
+            if cand.lower() in author_toks or has_speaker_colons:
+                _emit_txanda(cand)
+                out.append(m_in_word.group(2).strip())
+                skip_blank = False
+                continue
+
+        m_single = _SPEAKER_SINGLE_RE.match(ln)
+        if m_single and (multi_author or m_single.group(1).lower() in author_toks):
+            if len(_next_non_empty(lines, i + 1).split()) >= 2:
+                _emit_txanda(m_single.group(1))
+                continue
+
+        skip_blank = False
+        out.append(ln)
     return out
 
 
@@ -139,7 +218,7 @@ def parse_bdb_html(html: str, url: str) -> dict | None:
     lines_out: list[str] = []
     blank_run = 0
     for ln in raw_text.split("\n"):
-        cleaned = re.sub(r"[ \t\xa0]+", " ", ln).strip()
+        cleaned = _BIS_RE.sub("", re.sub(r"[ \t\xa0]+", " ", ln).strip()).strip()
         if not cleaned:
             blank_run += 1
             if blank_run == 1 and lines_out:
@@ -245,6 +324,8 @@ def main() -> None:
             f_done.write(url + "\n")
             f_done.flush()
             visited_urls.add(url)
+            if processed % 100 == 0:
+                print(f"[BDB] processed={processed} saved={saved} total_visited={len(visited_urls)}/{len(urls)}", flush=True)
             time.sleep(args.delay)
 
     print(f"Done. Processed {processed}, saved {saved} clean bertsos to {args.out}.")

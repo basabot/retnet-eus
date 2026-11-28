@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-221%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -81,7 +81,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (213 offline tests, no corpus or network needed)
+### 2. Verification & Tests (221 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -157,7 +157,7 @@ Run in strict order (each stage validates the next):
 │   ├── generate_bertso.py       # Phase 3 O(1) line-guided bertso generation CLI
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 213 offline pytest unit & regression tests
+└── tests/                       # 221 offline pytest unit & regression tests
 ```
 
 ---
@@ -165,4 +165,5 @@ Run in strict order (each stage validates the next):
 ## Data, Copyright & License
 
 - **Code License:** Licensed under the **GNU Affero General Public License v3.0 ([LICENSE](LICENSE))**. All dependencies are verified AGPL-3.0 compatible (MIT / Apache-2.0 / BSD).
-- **Corpus & Weights Disclaimer:** No scraped datasets, binary corpora (`data/`), or trained model checkpoints are included in this repository. Several Phase 1 sources (editorial books and press) carry third-party copyright and are intended strictly for **private, non-commercial research** — neither those corpora nor weights trained on them may be redistributed. For an open-weights reproduction, restrict training to openly licensed sources (`eu.wikipedia` CC-BY-SA-4.0, open-licensed EusCrawl subsets, and public-domain classic Armiarma authors).
+- **Open-Weights Base Corpus (`scripts/build_latxa.py`):** To train a base model whose weights can be freely distributed (including on Hugging Face), use `scripts/build_latxa.py`, which streams [`HiTZ/latxa-corpus-v2`](https://huggingface.co/datasets/HiTZ/latxa-corpus-v2) while enforcing a strict open-license allowlist (CC-BY, CC-BY-SA, CC0, Public Domain, plus Basque Parliament public proceedings — rejecting `NC`, `ND`, missing licenses, and poetry/bertso domains).
+- **Phase 1 & Phase 3 Copyright Disclaimer:** No scraped datasets, binary corpora (`data/`), or trained checkpoints are included in this repository. Legacy Phase 1 press/book sources carry third-party copyright and are restricted to private, non-commercial research. Likewise, Phase 3 transcriptions from **BDB (`bdb.bertsozale.eus`)** are subject to Bertsozale Elkartea's *lege-oharra*: they are restricted to **personal, private, non-profit educational/research use with attribution** and may not be redistributed or used to publish derived weights without prior written permission from Xenpelar Dokumentazio Zentroa (`xenpelar@bertsozale.eus`). For freely redistributable Phase 3 models, train exclusively on public-domain classic authors (Armiarma).

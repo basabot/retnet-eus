@@ -295,3 +295,74 @@ def test_empty_lines_do_not_shift_rhyme_parity():
     res = compute_bertso_reward(text, meter="kopla_handia")
     assert res["eval"]["rhyme_words"] == ["nekatu"]
     assert res["is_valid_bertso"] is False
+
+
+def test_hamabiko_meters_normalize_and_infer():
+    """Parametric meters (hamabikoa, hamalauko berdina, etc.) normalize and infer cleanly."""
+    from src.bertso_eval import METER_PATTERNS, infer_meter, normalize_meter_name
+
+    assert normalize_meter_name("Hamabiko handia (hg) / Sei puntuko handia (ip)") == "hamabiko_handia"
+    assert normalize_meter_name("Sei puntuko txikia (ip)") == "hamabiko_txikia"
+    assert normalize_meter_name(
+        "Hamalauko berdina, 7 puntuz eta 8 silabaz (hg) / Zazpi puntuko berdina 16 silabaz (ip)"
+    ) == "hamalauko_berdina"
+    assert len(METER_PATTERNS["hamabiko_handia"]) == 12
+    assert len(METER_PATTERNS["hamabiko_txikia"]) == 12
+    assert METER_PATTERNS["hamalauko_berdina"] == [8] * 14
+
+    stanza_12 = [
+        "Ni burrundaka mendirik mendi", "hor egiten naiz saiatu,",
+        "hega txikikin nere hegara", "egun guztian nekatu,",
+        "baina hala ta ere nere burua", "nik ezin neike ukatu,",
+        "lanian saiatzen naiz baino", "lorerik ezin topatu,",
+        "udaberrian aztertuko det", "zelai eskina guztia,",
+        "malkotan nago ezin topatu", "nik negurako eztia.",
+    ]
+    assert infer_meter(stanza_12) == "hamabiko_handia"
+
+
+def test_bdb_speaker_prefixes_colon_initials_and_bis():
+    """Regression: BDB speaker labels ('I. Zelaia:', 'A. Arzallus', 'Egaña: ...') and (bis) are normalized."""
+    html = """
+    <html><body><div id="transkripzioa">
+     <h4>2005-12-18 [Bertsoa] / Amets Arzallus, Andoni Egaña</h4>
+     <p><span class="emaitza_sekzioa">Neurria:</span> Zortziko handia<br/></p>
+     <hr/>
+     A. Arzallus<br/><br/>
+     Ni burrundaka mendirik mendi<br/>
+     hor egiten naiz saiatu (bis)<br/>
+     hega txikikin nere hegara<br/>
+     egun guztian nekatu,<br/>
+     baina hala ta ere nere burua<br/>
+     nik ezin neike ukatu,<br/>
+     lanian saiatzen naiz baino<br/>
+     lorerik ezin topatu.<br/><br/>
+     Egaña: Ni burrundaka mendirik mendi<br/>
+     hor egiten naiz saiatu,<br/>
+     hega txikikin nere hegara<br/>
+     egun guztian nekatu,<br/>
+     baina hala ta ere nere burua<br/>
+     nik ezin neike ukatu,<br/>
+     lanian saiatzen naiz baino<br/>
+     lorerik ezin topatu.<br/><br/>
+     I. Zelaia:<br/>
+     Ni burrundaka mendirik mendi<br/>
+     hor egiten naiz saiatu,<br/>
+     hega txikikin nere hegara<br/>
+     egun guztian nekatu,<br/>
+     baina hala ta ere nere burua<br/>
+     nik ezin neike ukatu,<br/>
+     lanian saiatzen naiz baino<br/>
+     lorerik ezin topatu.
+    </div></body></html>
+    """
+    rec = parse_bdb_html(html, "https://bdb/speakers")
+    assert rec is not None
+    assert "(bis)" not in rec["testua"]
+    stanzas = split_stanzas(rec["testua"])
+    assert len(stanzas) == 3
+    assert stanzas[0][0] == "[TXANDA: A. Arzallus]" and len(stanzas[0]) == 9
+    assert stanzas[1][0] == "[TXANDA: Egaña]" and len(stanzas[1]) == 9
+    assert stanzas[2][0] == "[TXANDA: I. Zelaia]" and len(stanzas[2]) == 9
+    # Verse line 2 ends with 'saiatu', not '(bis)'
+    assert stanzas[0][2] == "hor egiten naiz saiatu"
