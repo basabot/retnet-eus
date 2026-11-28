@@ -1,4 +1,4 @@
-# RETNET-EUS — Tokenik Gabeko Byte-Level RetNet / GLA Hizkuntza Eredua Euskaraz
+# RETNET-EUS — Tokenik Gabeko Byte-Level RetNet / GLA Hizkuntza Eredu Txikia (SLM) Euskaraz
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
@@ -7,7 +7,7 @@
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
-**Euskararako** hutsetik PyTorch-en eraikitako **byte mailako (tokenik gabeko)** hizkuntza eredu esperimentala, **Multi-Scale Retention (RetNet)** eta **Gated Linear Attention (GLA)** arkitekturetan oinarritua — BPE tokenizatzailerik eta `nn.Embedding` taularik gabe eredu nagusian —, parekotasun justuko **BPE Transformer baseline** batekin eta **Bertsolaritzarako** (SFT + GRPO RLVR + O(1) dekodifikazio gidatua) fase osoarekin.
+**Euskararako** hutsetik PyTorch-en eraikitako **byte mailako (tokenik gabeko) Hizkuntza Eredu Txiki (SLM, ~85M parametro)** esperimentala, **Multi-Scale Retention (RetNet)** eta **Gated Linear Attention (GLA)** arkitekturetan oinarritua — BPE tokenizatzailerik eta `nn.Embedding` taularik gabe eredu nagusian —, parekotasun justuko **BPE Transformer baseline** batekin eta **Bertsolaritzarako** (SFT + GRPO RLVR + O(1) dekodifikazio gidatua) fase osoarekin.
 
 ---
 

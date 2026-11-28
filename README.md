@@ -1,4 +1,4 @@
-# RETNET-EUS — Token-Free Byte-Level RetNet / GLA LLM for Basque
+# RETNET-EUS — Token-Free Byte-Level RetNet / GLA Small Language Model (SLM) for Basque
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
@@ -7,7 +7,7 @@
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
-Experimental **byte-level (token-free)** language model for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)** and **Gated Linear Attention (GLA)** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline** and a downstream **Bertsolarismo** (improvised Basque verse) SFT + GRPO (RLVR) + O(1) guided decoding suite.
+Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameters)** for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)** and **Gated Linear Attention (GLA)** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline** and a downstream **Bertsolarismo** (improvised Basque verse) SFT + GRPO (RLVR) + O(1) guided decoding suite.
 
 ---
 
