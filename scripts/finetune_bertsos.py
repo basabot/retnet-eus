@@ -180,6 +180,11 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
     log.info("SFT start: dev_bpb=%.4f (train_units=%d, dev_units=%d)",
              before["bpb"], len(train_units), len(dev_units))
 
+    best_path = Path(args.out_dir) / "bertso_sft_best.pt"
+    best_bpb = before["bpb"]
+    best_step = 0
+    saved_best = False
+
     t0 = time.monotonic()
     for step in range(1, args.max_steps + 1):
         opt.zero_grad(set_to_none=True)
@@ -208,17 +213,32 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
         if args.eval_every and step % args.eval_every == 0:
             ev = eval_sft(model, dev_units, args.seq_len, args.batch_size,
                           args.mask_header, args.dtype, device)
-            log.info("SFT EVAL step %d: dev_bpb %.4f", step, ev["bpb"])
+            is_best = ev["bpb"] < best_bpb
+            if is_best:
+                best_bpb = ev["bpb"]
+                best_step = step
+                save_checkpoint(best_path, model, opt, sched, step)
+                saved_best = True
+            log.info("SFT EVAL step %d: dev_bpb %.4f%s",
+                     step, ev["bpb"], " (NEW BEST)" if is_best else "")
 
     after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
                      args.mask_header, args.dtype, device)
     out_path = Path(args.out_dir) / "bertso_sft.pt"
     save_checkpoint(out_path, model, opt, sched, args.max_steps)
-    log.info("SFT saved to %s | dev_bpb %.4f -> %.4f (%.1fs)",
-             out_path, before["bpb"], after["bpb"], time.monotonic() - t0)
+    if after["bpb"] < best_bpb or not saved_best:
+        best_bpb = after["bpb"]
+        best_step = args.max_steps
+        save_checkpoint(best_path, model, opt, sched, args.max_steps)
+    log.info("SFT saved to %s (best=%s @ step %d, dev_bpb=%.4f) | %.4f -> %.4f (%.1fs)",
+             out_path, best_path, best_step, best_bpb,
+             before["bpb"], after["bpb"], time.monotonic() - t0)
     return {
         "mode": "sft",
         "checkpoint": str(out_path),
+        "best_checkpoint": str(best_path),
+        "best_dev_bpb": best_bpb,
+        "best_step": best_step,
         "dev_bpb_before": before["bpb"],
         "dev_bpb_after": after["bpb"],
         "steps": args.max_steps,
@@ -262,81 +282,110 @@ def run_grpo(args, model: RetNetModel, device: torch.device) -> dict:
 
     rng = random.Random(args.seed)
     reward_hist: list[float] = []
+    best_reward = float("-inf")
+    best_path = Path(args.out_dir) / "bertso_grpo_best.pt"
     t0 = time.monotonic()
 
     for step in range(1, args.max_steps + 1):
-        meter, prompt_str = rng.choice(prompts_pool)
-        prompt_bytes = prompt_str.encode("utf-8")
-
-        # 1. Group-G rollout in O(1) memory
-        completions: list[bytes] = []
-        rewards: list[float] = []
+        # 1. Multi-prompt rollout batch in O(1) memory with cached old_logp / ref_logp
+        trajs: list[tuple[bytes, int, float, torch.Tensor, torch.Tensor]] = []
+        step_rewards: list[float] = []
         exact_syls: list[int] = []
         pottos = 0
-        for g in range(args.group_size):
-            full = model.generate_bytes(
-                prompt_bytes,
-                max_new_bytes=args.max_gen_bytes,
-                temperature=args.temperature,
-                top_p=0.9,
-                seed=args.seed * 10000 + step * 100 + g,
-                device=device,
-            )
-            comp_bytes = full[len(prompt_bytes):]
-            # Truncate at <|endoftext|> if generated
-            eos_idx = comp_bytes.find(b"<|endoftext|>")
-            if eos_idx != -1:
-                comp_bytes = comp_bytes[:eos_idx]
-            if len(comp_bytes) < 2:
-                comp_bytes = b"\n\n"
-            comp_text = comp_bytes.decode("utf-8", errors="replace")
-            info = compute_bertso_reward(comp_text, meter=meter)
-            completions.append(prompt_bytes + comp_bytes)
-            rewards.append(info["reward"])
-            exact_syls.append(info["exact_syllables"])
-            pottos += int(info["has_potto"])
 
-        mean_r = sum(rewards) / len(rewards)
-        var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
+        for p_idx in range(max(1, args.prompts_per_step)):
+            meter, prompt_str = rng.choice(prompts_pool)
+            prompt_bytes = prompt_str.encode("utf-8")
+            group_seqs: list[bytes] = []
+            group_rewards: list[float] = []
+
+            for g in range(args.group_size):
+                full = model.generate_bytes(
+                    prompt_bytes,
+                    max_new_bytes=args.max_gen_bytes,
+                    temperature=args.temperature,
+                    top_p=0.9,
+                    seed=args.seed * 100000 + step * 1000 + p_idx * 50 + g,
+                    device=device,
+                )
+                comp_bytes = full[len(prompt_bytes):]
+                eos_idx = comp_bytes.find(b"<|endoftext|>")
+                if eos_idx != -1:
+                    comp_bytes = comp_bytes[:eos_idx]
+                if len(comp_bytes) < 2:
+                    comp_bytes = b"\n\n"
+                comp_text = comp_bytes.decode("utf-8", errors="replace")
+                info = compute_bertso_reward(comp_text, meter=meter)
+                group_seqs.append(prompt_bytes + comp_bytes)
+                group_rewards.append(info["reward"])
+                step_rewards.append(info["reward"])
+                exact_syls.append(info["exact_syllables"])
+                pottos += int(info["has_potto"])
+
+            g_mean = sum(group_rewards) / len(group_rewards)
+            g_var = sum((r - g_mean) ** 2 for r in group_rewards) / len(group_rewards)
+            g_std = math.sqrt(g_var)
+            if g_std < 1e-6:
+                continue  # zero variance group: skip noisy update
+            for seq_b, r in zip(group_seqs, group_rewards):
+                if len(seq_b) <= len(prompt_bytes):
+                    continue
+                adv = (r - g_mean) / (g_std + 1e-6)
+                with torch.no_grad():
+                    old_lp = _completion_logprobs(
+                        model, seq_b, len(prompt_bytes), args.dtype, device).detach()
+                    ref_lp = _completion_logprobs(
+                        ref_model, seq_b, len(prompt_bytes), args.dtype, device).detach()
+                trajs.append((seq_b, len(prompt_bytes), adv, old_lp, ref_lp))
+
+        mean_r = sum(step_rewards) / max(1, len(step_rewards))
+        var_r = sum((r - mean_r) ** 2 for r in step_rewards) / max(1, len(step_rewards))
         std_r = math.sqrt(var_r)
-        advs = [(r - mean_r) / (std_r + 1e-6) for r in rewards]
         reward_hist.append(mean_r)
 
-        # 2. GRPO gradient step + unbiased KL penalty against ref_model
-        opt.zero_grad(set_to_none=True)
-        model.train()
+        # 2. Clipped GRPO policy updates (PPO ratio clip + Schulman KL penalty)
         total_loss_val = 0.0
-        for seq_b, adv in zip(completions, advs):
-            if len(seq_b) <= len(prompt_bytes):
-                continue
-            logp = _completion_logprobs(model, seq_b, len(prompt_bytes), args.dtype, device)
-            with torch.no_grad():
-                ref_logp = _completion_logprobs(ref_model, seq_b, len(prompt_bytes), args.dtype, device)
-            ratio_log = ref_logp - logp
-            # Schulman non-negative KL estimator (DeepSeek-R1)
-            kl = (ratio_log.clamp(-10.0, 10.0).exp() - ratio_log - 1.0).mean()
-            pg = -(adv * logp.mean())
-            loss_g = (pg + args.beta_kl * kl) / len(completions)
-            loss_g.backward()
-            total_loss_val += loss_g.item()
-
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-        opt.step()
+        if trajs:
+            for _ in range(max(1, args.grpo_epochs)):
+                opt.zero_grad(set_to_none=True)
+                model.train()
+                epoch_loss = 0.0
+                for seq_b, p_len, adv, old_lp, ref_lp in trajs:
+                    logp = _completion_logprobs(model, seq_b, p_len, args.dtype, device)
+                    ratio = (logp - old_lp).clamp(-10.0, 10.0).exp()
+                    surr1 = ratio * adv
+                    surr2 = ratio.clamp(1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv
+                    pg = -torch.minimum(surr1, surr2).mean()
+                    ratio_ref = ref_lp - logp
+                    kl = (ratio_ref.clamp(-10.0, 10.0).exp() - ratio_ref - 1.0).mean()
+                    loss_t = (pg + args.beta_kl * kl) / len(trajs)
+                    loss_t.backward()
+                    epoch_loss += loss_t.item()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                opt.step()
+                total_loss_val = epoch_loss
         sched.step()
 
+        if mean_r > best_reward:
+            best_reward = mean_r
+            save_checkpoint(best_path, model, opt, sched, step)
+
         if args.log_every and (step % args.log_every == 0 or step == 1):
-            log.info("GRPO step %d/%d reward=%.2f (std=%.2f) exact_syl=%.1f potto=%d/%d loss=%.4f",
+            log.info("GRPO step %d/%d reward=%.2f (std=%.2f) exact_syl=%.1f potto=%d/%d trajs=%d loss=%.4f",
                      step, args.max_steps, mean_r, std_r,
-                     sum(exact_syls) / len(exact_syls), pottos, args.group_size,
-                     total_loss_val)
+                     sum(exact_syls) / max(1, len(exact_syls)),
+                     pottos, len(step_rewards), len(trajs), total_loss_val)
 
     out_path = Path(args.out_dir) / "bertso_grpo.pt"
     save_checkpoint(out_path, model, opt, sched, args.max_steps)
-    log.info("GRPO saved to %s | mean reward %.2f -> %.2f (%.1fs)",
-             out_path, reward_hist[0], reward_hist[-1], time.monotonic() - t0)
+    log.info("GRPO saved to %s (best=%s, reward=%.2f) | %.2f -> %.2f (%.1fs)",
+             out_path, best_path, best_reward,
+             reward_hist[0], reward_hist[-1], time.monotonic() - t0)
     return {
         "mode": "grpo",
         "checkpoint": str(out_path),
+        "best_checkpoint": str(best_path),
+        "best_reward": best_reward,
         "reward_first": reward_hist[0],
         "reward_last": reward_hist[-1],
         "steps": args.max_steps,
@@ -386,6 +435,12 @@ def main() -> None:
     ap.add_argument("--no-mask-header", dest="mask_header", action="store_false")
     # GRPO
     ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--prompts-per-step", type=int, default=4,
+                    help="distinct prompts accumulated per GRPO optimizer step")
+    ap.add_argument("--grpo-epochs", type=int, default=2,
+                    help="clipped policy update passes per rollout batch")
+    ap.add_argument("--clip-eps", type=float, default=0.2,
+                    help="PPO/GRPO probability ratio clipping epsilon")
     ap.add_argument("--max-gen-bytes", type=int, default=260)
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--beta-kl", type=float, default=0.04)

@@ -69,12 +69,13 @@ $PY scripts/finetune_bertsos.py --mode sft \
   --out-dir "$OUT_ROOT/bertso"
 
 $PY scripts/finetune_bertsos.py --mode grpo \
-  --sft-checkpoint "$OUT_ROOT/bertso/bertso_sft.pt" \
+  --sft-checkpoint "$OUT_ROOT/bertso/bertso_sft_best.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
   --retention-mode gated --dtype "$GRPO_DTYPE" \
   --seq-len "$SEQ" --chunk-size "$CHUNK" \
   --max-steps "$GRPO_STEPS" --warmup-steps 5 \
-  --lr 3e-5 --group-size "$GRPO_G" --max-gen-bytes "$GRPO_BYTES" \
+  --lr 3e-5 --group-size "$GRPO_G" --prompts-per-step 2 \
+  --max-gen-bytes "$GRPO_BYTES" \
   --log-every 5 --out-dir "$OUT_ROOT/bertso"
 
 echo "[4/4] O(1) generation comparison (base prose vs unguided vs guided bertso)..."
@@ -84,13 +85,13 @@ $PY scripts/generate.py --checkpoint "$OUT_ROOT/base/final.pt" \
   --retention-mode gated --prompt "Euskara " --max-bytes 160 --temperature 0.8
 
 echo "--- Bertso unguided (candidates=1) ---"
-$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_grpo.pt" \
+$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_grpo_best.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
   --retention-mode gated --meter zortziko_handia \
   --gaia "Negua iritsi da herrira" --candidates 1
 
 echo "--- Bertso O(1) line-guided (candidates=$GEN_CANDS) ---"
-$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_grpo.pt" \
+$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_grpo_best.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
   --retention-mode gated --meter zortziko_handia \
   --gaia "Negua iritsi da herrira" --candidates "$GEN_CANDS"
