@@ -237,8 +237,8 @@ def generate_guided_bertso(
 
                 avg_lp = sum_logp / max(1, len(buf))
                 score = avg_lp
-                if not valid_utf8 or not line_txt:
-                    score -= 20.0
+                if not valid_utf8 or not line_txt or "<|endoftext|>" in line_txt or line_txt.startswith("["):
+                    score -= 30.0
                 else:
                     got_syl = count_syllables(line_txt)
                     diff = abs(got_syl - target_syl)

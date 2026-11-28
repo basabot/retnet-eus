@@ -92,8 +92,9 @@ def main() -> None:
     print(f"=== {res['meter']} | reward={res['reward']:.2f} | "
           f"exact_syllables={res['exact_syllables']}/{len(res['target_syllables'])} ===")
     ev = res["eval"]
+    syls = ev["syllables"] if ev else []
     for i, ln in enumerate(res["lines"]):
-        got = ev["syllables"][i] if ev else 0
+        got = syls[i] if i < len(syls) else 0
         tgt = res["target_syllables"][i]
         mark = "OK" if got == tgt else f"{got}/{tgt}"
         print(f"  {i+1}. [{mark:>4}] {ln}")
