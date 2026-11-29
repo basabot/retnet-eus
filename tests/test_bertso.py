@@ -303,9 +303,14 @@ def test_hamabiko_meters_normalize_and_infer():
 
     assert normalize_meter_name("Hamabiko handia (hg) / Sei puntuko handia (ip)") == "hamabiko_handia"
     assert normalize_meter_name("Sei puntuko txikia (ip)") == "hamabiko_txikia"
+    assert normalize_meter_name("Lauko handia (hg) / Bi puntuko handia (ip)") == "kopla_handia"
+    assert normalize_meter_name("Lauko txikia (hg) / Bi puntuko txikia (ip)") == "kopla_txikia"
     assert normalize_meter_name(
         "Hamalauko berdina, 7 puntuz eta 8 silabaz (hg) / Zazpi puntuko berdina 16 silabaz (ip)"
     ) == "hamalauko_berdina"
+    # Non-8-syllable berdina variants must NOT map to 8-syllable zortziko_berdina
+    assert normalize_meter_name("Zortziko berdina, 4 puntuz eta 7 silabaz (hg)") is None
+    assert normalize_meter_name("Zortziko berdina (hg)") is None
     assert len(METER_PATTERNS["hamabiko_handia"]) == 12
     assert len(METER_PATTERNS["hamabiko_txikia"]) == 12
     assert METER_PATTERNS["hamalauko_berdina"] == [8] * 14

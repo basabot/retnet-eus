@@ -290,13 +290,17 @@ def normalize_meter_name(raw_neurria: str | None) -> str | None:
     s = raw_neurria.lower().strip()
     if s in METER_PATTERNS:
         return s
+    if "lauko handi" in s or "bi puntuko handi" in s:
+        return "kopla_handia"
+    if "lauko txiki" in s or "bi puntuko txiki" in s:
+        return "kopla_txikia"
     for hg_name, ip_name, n_lines in _METER_FAMILIES:
         if hg_name in s or (n_lines >= 8 and ip_name in s):
             if "handi" in s:
                 return f"{hg_name}_handia"
             if "txiki" in s:
                 return f"{hg_name}_txikia"
-            if n_lines >= 8 and "berdin" in s and ("8 silab" in s or "16 silab" in s or "silab" not in s):
+            if n_lines >= 8 and "berdin" in s and ("8 silab" in s or "16 silab" in s):
                 return f"{hg_name}_berdina"
     return None
 
