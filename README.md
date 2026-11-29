@@ -26,10 +26,10 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
 
    Operating directly on raw UTF-8 bytes eliminates tokenizer fragmentation by construction and exposes the sub-character phonetic/orthographic structure required for **syllable counting and rhyme** (Bertsolarismo).
 
-2. **Audited Deduplicated Corpus (6.134 GB net, 0.0018% dev/train leakage):**
-   - Multi-source Basque prose corpus (Wikipedia, literature, press, curated web crawls) filtered with calibrated fastText language ID (`lid.176`), bilingual stopword filtering, charset whitelisting, SHA-256 exact dedup with `BuildLock` (`fcntl.flock`), and global MinHash LSH near-dedup (`J >= 0.8`, 76,006 near-duplicate documents removed).
-   - Deterministic document-level split by SHA-256 hash (`corpus_train.bin` 5.82 GB / `corpus_dev.bin` 316 MB): dev↔train near-dup leakage reduced from 5.59% to **0.0018%**, with **0.000%** dev-internal near-duplicates.
-   - Streamed directly via `numpy.memmap` (`uint8`) — never loaded into RAM.
+2. **Audited Open-License Base Corpus (3.876 GB net, 0.05% LID contamination, 0.000% dev/train leakage):**
+   - Built via [`scripts/build_latxa.py`](scripts/build_latxa.py) by streaming [`HiTZ/latxa-corpus-v2`](https://huggingface.co/datasets/HiTZ/latxa-corpus-v2) with a strict commercial-safe open-license allowlist (`CC-BY-SA`, `CC-BY`, `CC0`, `Public Domain`, plus Basque Parliament `parleus` proceedings — rejecting `NC`, `ND`, missing licenses, legal gazettes, and bertso/poetry domains so the base model remains poetry-blind).
+   - Audited directly with `src/audit.py`: **0.05%** LID contamination (`1/2,000` paragraphs with `top_label != eu`, mean `p(eu) = 0.912`); MinHash LSH (`J >= 0.8`) identified **947** cross-source `euscrawl-v2 ↔ zelaihandi` near-duplicates in `dev` (`5.70%`), which were removed to yield **15,680** clean dev documents (**38.52 MB**) with **0.000%** dev↔train near-duplicate leakage (`corpus_train.bin` **3.835 GB** / `corpus_dev.bin` **38.52 MB** across `crawl`, `prensa`, `wiki`, `parlamento`).
+   - Streamed directly via `numpy.memmap` (`uint8`) — never loaded into RAM. *(Legacy Phase 1 multi-source scraping + MinHash dedup pipeline remains available for private research corpora).*
 
 3. **Architecture & Training Recipe (~85M scale):**
 
@@ -47,10 +47,11 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O and 1D norms) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
    - **Fair Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`) and `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`) compare both models in exact **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
 
-4. **Bertsolarismo (Phase 3 — Experimental Pipeline, Preliminary 5M Validation):**
+4. **Bertsolarismo (Phase 3 — Calibrated Verifier & 5.3M Prototype Validation):**
    - The base prose model stays strictly blind to poetry.
-   - Phase 3 implements an experimental verse pipeline (public-domain Armiarma classics + BDB transcriptions with `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` turns, and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR** (rejection sampling fine-tuning via the calibrated verifier), and optional **GRPO** (once SFT/RFT pass-rate is high enough).
-   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines against calibrated Basque prosody rules (`src/bertso_eval.py`: optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban), and commits only the best valid line. *(85M HPC training results pending; preliminary validation completed on a 5M local prototype).*
+   - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **48,351 stanzas / 27.35 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR**, and optional **GRPO**.
+   - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
+   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines, and commits only the best valid line. *(Preliminary 5.3M prototype validated: SFT `dev_bpb` 3.02 → 1.48 monotonic with 91.7% guided RFT pass rate; 85M HPC training pending).*
 
 ---
 
@@ -58,14 +59,14 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
 
 ```mermaid
 flowchart LR
-    A["Basque Sources\n(Wiki, Books, Press, Crawls)"] --> B["Clean + LID + MinHash Dedup\n6.134 GB · 0.0018% leakage"]
-    B --> C["corpus_train.bin (5.82 GB)\ncorpus_dev.bin (316 MB)"]
+    A["HiTZ/latxa-corpus-v2\n(Open CC-BY-SA / PD)"] --> B["build_latxa.py\nPoetry-Blind + Audit\n0.05% LID · 0.000% leak"]
+    B --> C["corpus_train.bin (3.84 GB)\ncorpus_dev.bin (38.5 MB)"]
     C --> D["ByteDataset (memmap)\nuint8 [B, L]"]
     D --> E["BitLevelProjection\n8 bits -> SwiGLU"]
     E --> F["12x RetNet / GLA Blocks\nRoPE + QK-Norm + GroupNorm + Swish"]
     F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
     C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
-    F --> I["Phase 3: Bertsolarismo\nSFT [OINAK] + GRPO (RLVR)"]
+    F --> I["Phase 3: Bertsolarismo\nSFT [OINAK] + RFT / GRPO"]
     I --> J["O(1) State-Cloning Decoder\n(~3.1 MB state · bertso_eval.py)"]
 ```
 
@@ -146,6 +147,7 @@ Run in strict order (each stage validates the next):
 │   ├── bertso_decode.py         # O(1) state-cloning line-guided bertso decoder & RLVR reward
 │   └── ...                      # Phase 1 extraction, validation, MinHash dedup & corpus packing
 ├── scripts/
+│   ├── build_latxa.py           # Streaming open-license Latxa v2 corpus builder (HF-publishable)
 │   ├── train.py                 # Base RetNet / GLA training CLI
 │   ├── train_bpe_tokenizer.py   # Train-only 32k ByteLevel BPE tokenizer
 │   ├── train_bpe_baseline.py    # Baseline BPE Transformer training CLI

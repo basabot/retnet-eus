@@ -26,9 +26,9 @@
 
    Zuzenean UTF-8 byteekin lan egiteak tokenizatzaileen zatiketa ezabatzen du eraikuntzaz, eta **silaba-kontaketa eta errima fonetikoa** (bertsolaritza) bezalako zereginetarako egitura ortografikoa agerian uzten du.
 
-2. **Corpus Auditoriatua eta Deduplikatua (6,134 GB garbi, %0,0018ko filtrazioa):**
-   - Euskarazko prosa-corpus anitza (Wikipedia, literatura, prentsa, crawl-ak), kalibratutako `fastText` hizkuntza-identifikazioarekin (`lid.176`), elebitasun-iragazkiarekin, karaktere-zerrenda zuriarekin, SHA-256 deduplikazio zehatzarekin (`BuildLock`) eta MinHash LSH deduplikazio globalarekin (`J >= 0.8`, 76.006 dokumentu ia-bikoiztu kenduta).
-   - Dokumentu mailako train/dev banaketa determinista SHA-256 hash bidez (`corpus_train.bin` 5,82 GB / `corpus_dev.bin` 316 MB): dev↔train filtrazioa %5,59tik **%0,0018ra** jaitsia, eta **%0,000** dev barneko ia-bikoiztu.
+2. **Lizentzia Irekiko Oinarrizko Corpus Auditoriatua (3,876 GB garbi, %0,05 LID kutsadura, %0,000 filtrazioa):**
+   - [`scripts/build_latxa.py`](scripts/build_latxa.py) bidez [`HiTZ/latxa-corpus-v2`](https://huggingface.co/datasets/HiTZ/latxa-corpus-v2)-tik streaming bidez eraikia, lizentzia ireki komertzialen iragazki zorrotzarekin (`CC-BY-SA`, `CC-BY`, `CC0`, `Public Domain` + Eusko Legebiltzarreko `parleus` — `NC`, `ND`, lizentziarik gabekoak, aldizkari ofizialak eta bertso/poesia domeinuak baztertuz).
+   - `src/audit.py`-rekin neurtua: **%0,05** LID kutsadura (`1/2.000` paragrafo, batez besteko `p(eu) = 0,912`); MinHash LSH-k (`J >= 0,8`) `euscrawl-v2 ↔ zelaihandi` arteko **947** ia-bikoiztu detektatu zituen `dev`-en (%5,70) eta kendu egin dira: **15.680** `dev` dokumentu garbi (**38,52 MB**) eta **%0,000** dev↔train filtrazioa (`corpus_train.bin` **3,835 GB** / `corpus_dev.bin` **38,52 MB**).
    - `numpy.memmap` bidez irakurria (`uint8`), RAMean inoiz osorik kargatu gabe.
 
 3. **Arkitektura eta Entrenamendua (~85M eskala):**
@@ -47,10 +47,11 @@
    - **Zehaztasuna eta Optimizazioa:** `fp32` master pisuak + `autocast(bf16)`, `fp32` egoera errekurrentea `s`, RoPE, `z-loss`, **Muon hibridoa** (`src/optim.py`) edo `AdamW`, **WSD** (*Warmup-Stable-Decay*) edo `Cosine`, `--compile` eta Triton `flash-linear-attention` (`--use-fla`) konexio aukerakoa.
    - **Ebaluazio Justua:** `StratifiedDevEvaluator` eta `StratifiedBPEDevEvaluator` moduluak eredu biak **`bits/byte`** metrika zehatz berdinean konparatzen dituzte `corpus_dev.bin` leiho estratifikatu berdinetan.
 
-4. **Bertsolaritza (3. Fasea — Pipeline Esperimentala, 5M Lehen Balidazioa):**
+4. **Bertsolaritza (3. Fasea — Egiaztatzaile Kalibratua eta 5,3M Balidazioa):**
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
-   - 3. fasean bertso egituratuen pipeline esperimentala inplementatu da (Armiarmako klasikoak jabari publikoan + BDB transkripzioak `[GAIA]`, `[DOINUA]`, `[NEURRIA]`, `[TXANDA]` eta **`[OINAK]`** plangintzarekin): goiburu maskaratuko **SFT**, **RFT / STaR** (egiaztatzaile kalibratuarekin iragazitako lagin onenekin doitzea) eta aukerako **GRPO**.
-   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin), $K$ hautagai kalibratutako `src/bertso_eval.py` egiaztatzailearekin puntuatzen ditu (`syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua) eta onena hautatzen du. *(85M HPC emaitzak egiteke; lehen balidazio lokala 5M prototipoan egina).*
+   - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **48.351 estrofa / 27,35 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT**, **RFT / STaR** eta aukerako **GRPO**.
+   - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
+   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin) eta hautagai onena hautatzen du. *(5,3M prototipoan balidatua: SFT `dev_bpb` 3,02 → 1,48 monotonikoa, %91,7 RFT gainditze-tasa; 85M HPC entrenamendua egiteke).*
 
 ---
 
