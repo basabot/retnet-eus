@@ -373,3 +373,49 @@ def test_cli_flags_nivel1_y_nivel2():
     assert cfg.qk_norm is False
     assert cfg.z_loss == pytest.approx(2e-4)
     assert cfg.compile_model is True
+
+
+def test_ab_input_layer_corpus_dir_and_gated_mode(tmp_path):
+    """ab_input_layer accepts custom --corpus-dir (e.g. latxa_open) and --retention-mode gated."""
+    import json
+    from scripts.ab_input_layer import main as ab_main
+
+    corpus_dir = tmp_path / "latxa_open"
+    corpus_dir.mkdir()
+    payload = ("Euskara eta bertsolaritza bizi-bizi daude gaur egun. " * 80).encode("utf-8")
+    (corpus_dir / "corpus_train.bin").write_bytes(payload)
+    (corpus_dir / "corpus_dev.bin").write_bytes(payload)
+    (corpus_dir / "manifest_dev.jsonl").write_text(
+        json.dumps({"offset": 0, "bytes": len(payload), "estrato": "wiki"}) + "\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "split_stats.json").write_text(
+        json.dumps({"weights": {"wiki": 1.0}}), encoding="utf-8",
+    )
+    out_dir = tmp_path / "ab_out"
+    ab_main([
+        "--corpus-dir", str(corpus_dir),
+        "--retention-mode", "gated",
+        "--optimizer", "muon",
+        "--scheduler", "wsd",
+        "--steps", "2",
+        "--eval-every", "2",
+        "--seeds", "0",
+        "--warmup-steps", "1",
+        "--seq-len", "64",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--chunk-size", "32",
+        "--windows-per-estratum", "1",
+        "--hidden-dim", "32",
+        "--num-layers", "1",
+        "--num-heads", "4",
+        "--ffn-dim", "64",
+        "--out-dir", str(out_dir),
+        "--cpu",
+    ])
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert "bits" in summary and "embedding" in summary
+    assert len(summary["bits"]["bpb"]) == 1
+    assert (out_dir / "bits_seed0.json").exists()
+    assert (out_dir / "embedding_seed0.json").exists()

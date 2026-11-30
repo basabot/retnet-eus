@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-235%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-236%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -88,7 +88,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (235 offline tests, no corpus or network needed)
+### 2. Verification & Tests (236 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -106,50 +106,82 @@ bash scripts/run_local_e2e.sh --quick
 bash scripts/run_local_e2e.sh --afternoon
 ```
 
-### 4. HPC Training Protocol (~85M scale)
+### 4. HPC Training Protocol (~85M scale, 1× H100 80 GB)
 
-Run in strict order (each stage validates the next):
+Defaults are tuned for **1× NVIDIA H100 80 GB** (`B=16, grad_accum=1, --compile`, `peak-tflops 989` SXM / `756` PCIe; override via env vars for smaller GPUs). Single-GPU per process with resumable atomic checkpoints (on multi-GPU nodes launch independent jobs via `CUDA_VISIBLE_DEVICES`). Before launching, transfer the gitignored data artifacts (`data/corpus/latxa_open/`, `data/bertsos.bin`, `data/bertsos_manifest.jsonl`, `data/eval/bertso_prompts_100.json`) — or regenerate `latxa_open` on HPC with `scripts/build_latxa.py` — and optionally install `transformers accelerate` (for `eval_hf_bpb.py`) and `flash-linear-attention` (for `--use-fla`).
+
+Use the idempotent stage launcher [`scripts/run_hpc_85m.sh`](scripts/run_hpc_85m.sh):
 
 ```bash
-# 1. Overfit smoke gate (both input-layer arms)
-.venv/bin/python scripts/overfit_smoke.py --steps 50 --batch-size 4 --seq-len 2048
-.venv/bin/python scripts/overfit_smoke.py --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding
+# Pre-flight GPU, packages & data check
+bash scripts/run_hpc_85m.sh --stage check
 
-# 2. Chunk-size MFU benchmark (pick fastest chunk; optionally add --compile or --use-fla)
-.venv/bin/python scripts/mfu_probe.py --chunks 64,256,512,1024 --batch-size 8 --seq-len 16384 --peak-tflops 155
+# Full main GLA pipeline on 1× H100 (check -> smoke -> mfu -> pretrain 37k steps ~2.5 epochs -> SFT -> eval)
+bash scripts/run_hpc_85m.sh --stage all
+
+# Optional ablations / matched baseline (same GPU after main run, or parallel via CUDA_VISIBLE_DEVICES)
+bash scripts/run_hpc_85m.sh --stage ab
+bash scripts/run_hpc_85m.sh --stage bpe
+RETENTION_MODE=delta USE_FLA=1 bash scripts/run_hpc_85m.sh --stage all
+```
+
+Or run each stage explicitly in strict order (every step targets `data/corpus/latxa_open/`, calibrated to ~2.5 epochs / ~9.7 GB seen):
+
+```bash
+# 1. Overfit smoke gate (both input-layer arms on latxa_open)
+.venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
+    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048
+.venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
+    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding
+
+# 2. Chunk-size MFU benchmark on H100 (pick fastest chunk; optionally add --use-fla)
+.venv/bin/python scripts/mfu_probe.py --chunks 64,256,512,1024 --batch-size 16 --seq-len 16384 \
+    --peak-tflops 989 --retention-mode gated --compile
 
 # 3. Paired A/B ablation (BitLevelProjection vs nn.Embedding, 2 seeds x 2000 steps)
-.venv/bin/python scripts/ab_input_layer.py --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096
+.venv/bin/python scripts/ab_input_layer.py --corpus-dir data/corpus/latxa_open \
+    --retention-mode gated --optimizer muon --scheduler wsd \
+    --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096 --batch-size 16 --grad-accum 1
 
-# 4. Main GLA training run (2-3 epochs over latxa_open; use --retention-mode delta --use-fla as ablation if fla is installed)
+# 4. Main GLA training run (~2.5 epochs = 37,000 steps at 262 KB/step over 3.835 GB latxa_open)
 .venv/bin/python scripts/train.py --retention-mode gated --optimizer muon --scheduler wsd \
     --corpus-path data/corpus/latxa_open/corpus_train.bin \
+    --manifest-path data/corpus/latxa_open/manifest_train.jsonl \
     --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
     --dev-manifest-path data/corpus/latxa_open/manifest_dev.jsonl \
     --split-stats-path data/corpus/latxa_open/split_stats.json \
-    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing \
-    --checkpoint-dir data/checkpoints
+    --max-steps 37000 --warmup-steps 1000 --batch-size 16 --grad-accum 1 \
+    --chunk-size 256 --num-workers 4 --gradient-checkpointing --compile \
+    --checkpoint-dir data/hpc_85m_gated/base
 
-# 5. Fair BPE Transformer baseline in parallel (same stratified corpus_dev.bin in bits/byte)
-.venv/bin/python scripts/train_bpe_tokenizer.py --mb 200 --vocab 32000
-.venv/bin/python scripts/train_bpe_baseline.py --max-steps 50000 --batch-size 8 \
-    --grad-accum 2 --gradient-checkpointing
+# 5. Fair BPE Transformer baseline (byte-matched ~2.5 epochs = 30,000 steps)
+.venv/bin/python scripts/train_bpe_tokenizer.py --train-bin data/corpus/latxa_open/corpus_train.bin \
+    --out data/models/bpe_eu_32k_latxa.json --mb 200 --vocab 32000
+.venv/bin/python scripts/train_bpe_baseline.py \
+    --corpus-path data/corpus/latxa_open/corpus_train.bin \
+    --tokenizer-path data/models/bpe_eu_32k_latxa.json \
+    --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
+    --dev-manifest-path data/corpus/latxa_open/manifest_dev.jsonl \
+    --split-stats-path data/corpus/latxa_open/split_stats.json \
+    --max-steps 30000 --warmup-steps 1000 --batch-size 16 --grad-accum 1 \
+    --gradient-checkpointing --checkpoint-dir data/hpc_85m_bpe
 
 # 6. Phase 3 Bertsolaritza SFT at 85M (matching --retention-mode; --oinak-dropout 0.2 keeps pure prompts in-distribution)
 .venv/bin/python scripts/pack_bertsos.py
 .venv/bin/python scripts/finetune_bertsos.py --mode sft \
-    --base-checkpoint data/checkpoints/final.pt --retention-mode gated \
+    --base-checkpoint data/hpc_85m_gated/base/final.pt --retention-mode gated \
     --optimizer muon --scheduler wsd --seq-len 512 --chunk-size 256 \
     --batch-size 16 --max-steps 4000 --warmup-steps 150 --lr 2e-4 \
-    --oinak-dropout 0.2 --out-dir data/checkpoints_bertso
+    --oinak-dropout 0.2 --out-dir data/hpc_85m_gated/bertso
 
 # 7. Phase 3 Pure-vs-Hybrid evaluation (matching --retention-mode) & external HF upper bound (Latxa-Qwen3.5-2B)
 .venv/bin/python scripts/eval_bertso_suite.py \
-    --checkpoint data/checkpoints_bertso/bertso_sft_best.pt --retention-mode gated \
+    --checkpoint data/hpc_85m_gated/bertso/bertso_sft_best.pt --retention-mode gated \
     --prompts-file data/eval/bertso_prompts_100.json --modes pure,oinak,hybrid --candidates 16 \
-    --json-out data/eval/suite_85m_sft_100p_k16.json
+    --json-out data/hpc_85m_gated/eval/suite_85m_sft_100p_k16.json
 .venv/bin/python scripts/eval_hf_bpb.py --model HiTZ/Latxa-Qwen3.5-2B \
-    --prompts-file data/eval/bertso_prompts_100.json --json-out data/eval/latxa_qwen35_2b.json
+    --prompts-file data/eval/bertso_prompts_100.json \
+    --json-out data/hpc_85m_gated/eval/hf_upper_bound.json
 ```
 
 ---
@@ -187,8 +219,9 @@ Run in strict order (each stage validates the next):
 │   ├── eval_bertso_suite.py     # Phase 3 Pure LM vs [OINAK] vs Hybrid O(1) + diversity benchmark
 │   ├── eval_hf_bpb.py           # External HF CausalLM upper-bound evaluator (BPB + Bertso suite)
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
+│   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 235 offline pytest unit & regression tests
+└── tests/                       # 236 offline pytest unit & regression tests
 ```
 
 ---

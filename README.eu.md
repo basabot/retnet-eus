@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-235%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-236%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -65,7 +65,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (235 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (236 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -85,7 +85,7 @@ bash scripts/run_local_e2e.sh --afternoon
 
 ### 4. HPC Entrenamendu Sekuentzia (~85M)
 
-Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py` → `finetune_bertsos.py` → `eval_bertso_suite.py` + `eval_hf_bpb.py`).
+Erabili [`scripts/run_hpc_85m.sh`](scripts/run_hpc_85m.sh) jaurtitzaile idempotente eta berrekigarria (`bash scripts/run_hpc_85m.sh --stage check`, ondoren `--stage all` edo etapa solteak `smoke|mfu|ab|pretrain|bpe|sft|eval`), edo ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`latxa_open`-en ~2,5 epokatarako kalibratua: 37.000 pauso GLA-n / 30.000 pauso BPE-n).
 
 ---
 

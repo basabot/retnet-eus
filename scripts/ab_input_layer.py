@@ -37,7 +37,7 @@ from src.train import (TrainingConfig, _amp_ctx, build_optimizer,  # noqa: E402
                        build_scheduler, micro_step)
 import torch.nn.functional as F  # noqa: E402
 
-SPLIT = Path("data/corpus/split")
+DEFAULT_CORPUS_DIR = Path("data/corpus/split")
 
 
 def run_arm(cfg: TrainingConfig, arm: str, seed: int, args, evaluator) -> dict:
@@ -89,8 +89,11 @@ def run_arm(cfg: TrainingConfig, arm: str, seed: int, args, evaluator) -> dict:
             "input_layer": arm}
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--corpus-dir", default=str(DEFAULT_CORPUS_DIR),
+                    help="directory containing corpus_train.bin, corpus_dev.bin, "
+                         "manifest_dev.jsonl, and split_stats.json")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--seeds", default="0,1")
@@ -107,22 +110,38 @@ def main() -> None:
     ap.add_argument("--num-layers", type=int, default=12)
     ap.add_argument("--num-heads", type=int, default=12)
     ap.add_argument("--ffn-dim", type=int, default=1792)
+    ap.add_argument("--retention-mode", default="fixed",
+                    choices=["fixed", "gated", "delta"])
+    ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
+    ap.add_argument("--use-fla", action="store_true")
     ap.add_argument("--out-dir", default="data/ab")
     ap.add_argument("--cpu", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    corpus_dir = Path(args.corpus_dir)
+    train_bin = corpus_dir / "corpus_train.bin"
+    dev_bin = corpus_dir / "corpus_dev.bin"
+    dev_man = corpus_dir / "manifest_dev.jsonl"
+    stats_path = corpus_dir / "split_stats.json"
+    for req in (train_bin, dev_bin, dev_man, stats_path):
+        if not req.exists():
+            raise FileNotFoundError(f"Required corpus file not found: {req}")
 
     cfg = TrainingConfig(
-        corpus_path=str(SPLIT / "corpus_train.bin"), seq_len=args.seq_len,
+        corpus_path=str(train_bin), seq_len=args.seq_len,
         batch_size=args.batch_size, grad_accum=args.grad_accum,
         warmup_steps=args.warmup_steps, peak_lr=args.peak_lr,
         max_steps=args.steps, chunk_size=args.chunk_size,
         use_chunkwise=True, gradient_checkpointing=not args.cpu,
         hidden_dim=args.hidden_dim, num_layers=args.num_layers,
         num_heads=args.num_heads, ffn_dim=args.ffn_dim,
+        retention_mode=args.retention_mode, optimizer=args.optimizer,
+        scheduler=args.scheduler, use_fla=args.use_fla,
         max_seq_len=max(args.seq_len, 256))
-    stats = json.loads((SPLIT / "split_stats.json").read_text())
-    ev = StratifiedDevEvaluator(SPLIT / "corpus_dev.bin",
-                                SPLIT / "manifest_dev.jsonl",
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    ev = StratifiedDevEvaluator(dev_bin,
+                                dev_man,
                                 weights=stats["weights"],
                                 seq_len=args.seq_len,
                                 windows_per_estratum=args.windows_per_estratum)
