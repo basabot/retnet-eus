@@ -11,10 +11,12 @@ from scripts.build_bertsos_armiarma import parse_armiarma_html
 from scripts.build_bertsos_bdb import classify_bdb_quality, parse_bdb_html
 from scripts.pack_bertsos import pack_bertsos
 from src.bertso_eval import (
+    METER_PATTERNS,
     check_potto_and_poor_rhyme,
     count_syllables,
     evaluate_stanza,
     extract_rhyme_words,
+    normalize_meter_name,
     score_bertso,
     split_stanzas,
 )
@@ -176,6 +178,86 @@ def test_pack_bertsos_filtra_corruptos_y_duplicados(tmp_path):
     assert "[LERROAK: 8]" in content
     assert "[OINAK: saiatu, nekatu, ukatu, topatu]" in content
     assert "[BERTSOA]\nNi burrundaka" in content
+
+
+_ZH = [  # canonical zortziko handia (10/8 x4)
+    "Ni burrundaka mendirik mendi",
+    "hor egiten naiz saiatu,",
+    "hega txikikin nere hegara",
+    "egun guztian nekatu,",
+    "baina hala ta ere nere burua",
+    "nik ezin neike ukatu,",
+    "lanian saiatzen naiz baino",
+    "lorerik ezin topatu.",
+]
+_ZH_NEURRIA = "Zortziko handia (hg) / Lau puntuko handia (ip)"
+
+
+def _pack_one(tmp_path, testua: str, neurria: str = _ZH_NEURRIA):
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text(json.dumps({
+        "id": "https://bdb/t1", "egilea": "X", "neurria": neurria,
+        "testua": testua, "quality_tier": "2"}) + "\n", encoding="utf-8")
+    out_bin, out_man = tmp_path / "o.bin", tmp_path / "m.jsonl"
+    stats = pack_bertsos(str(raw), str(out_bin), str(out_man))
+    recs = [json.loads(ln) for ln in out_man.read_text(encoding="utf-8").splitlines()]
+    return stats, recs, out_bin.read_bytes()
+
+
+def test_normalize_meter_name_no_confunde_hamalauko_con_lauko():
+    """"hamaLAUKO handia" contains "lauko handi": the kopla rule must be whole-word."""
+    assert normalize_meter_name("Hamalauko handia (hg) / Zazpi punctuko handia (ip)") == "hamalauko_handia"
+    assert normalize_meter_name("Hamalauko txikia (hg) / Zazpi punctuko txikia (ip)") == "hamalauko_txikia"
+    assert normalize_meter_name("Lauko handia (hg) / Bi punctuko handia (ip)") == "kopla_handia"
+    assert normalize_meter_name("Kopla txikia") == "kopla_txikia"
+
+
+def test_pack_fusiona_fragmentos_cortos_a_traves_de_txanda(tmp_path):
+    """A bertso split 6+2 by a mid-verse [TXANDA] marker is reassembled as one 8-line unit."""
+    testua = ("[TXANDA: A. Egaña]\n" + "\n".join(_ZH[:6])
+              + "\n\n[TXANDA: Kaixomaitiarako]\n" + "\n".join(_ZH[6:]) )
+    stats, recs, content = _pack_one(tmp_path, testua)
+    assert stats["packed"] == 1 and stats["merged_units"] == 1
+    assert recs[0]["meter_key"] == "zortziko_handia" and recs[0]["num_lines"] == 8
+    assert recs[0]["txanda"] == "A. Egaña"
+    assert content.decode("utf-8").count("\n") >= 8
+    assert "[LERROAK: 8]" in content.decode("utf-8")
+
+
+def test_pack_elimina_nota_parentetica(tmp_path):
+    """A parenthetical stage note inside an otherwise perfect stanza is dropped (9 -> 8 lines)."""
+    testua = "\n".join(_ZH[:4] + ["(O. Iguarani buruz)"] + _ZH[4:])
+    stats, recs, content = _pack_one(tmp_path, testua)
+    assert stats["packed"] == 1
+    assert recs[0]["meter_key"] == "zortziko_handia" and recs[0]["num_lines"] == 8
+    assert "Iguarani" not in content.decode("utf-8")
+    assert "[LERROAK: 8]" in content.decode("utf-8")
+
+
+def test_pack_repara_n_mas_uno_sin_nota(tmp_path):
+    """A 9-line unit is repaired by dropping the single line whose removal makes
+    ``infer_meter`` agree with the source label (and counted in ``dropped_lines``)."""
+    # Insert a 2-syllable interjection that fits neither the 10 nor the 8 slot:
+    # removing it is the only single-line deletion yielding a valid 10/8 stanza.
+    stray = "Agur!"
+    testua = "\n".join(_ZH[:3] + [stray] + _ZH[3:])
+    stats, recs, content = _pack_one(tmp_path, testua)
+    assert stats["dropped_lines"] == 1 and stats["packed"] == 1
+    assert recs[0]["meter_key"] == "zortziko_handia" and recs[0]["num_lines"] == 8
+    assert "Agur!" not in content.decode("utf-8")
+
+
+def test_pack_nunca_emite_neurria_inconsistente_con_lerroak(tmp_path):
+    """A 6-line fragment labeled zortziko_handia becomes ``unknown`` instead of
+    a header claiming a meter whose length contradicts ``[LERROAK]``."""
+    stats, recs, content = _pack_one(tmp_path, "\n".join(_ZH[:6]))
+    assert recs[0]["meter_key"] == "unknown" and recs[0]["num_lines"] == 6
+    assert "[NEURRIA:" not in content.decode("utf-8")
+    assert "[LERROAK: 6]" in content.decode("utf-8")
+    # Invariant: every known-meter unit has exactly len(pattern) lines.
+    for r in recs:
+        if r["meter_key"] in METER_PATTERNS:
+            assert r["num_lines"] == len(METER_PATTERNS[r["meter_key"]])
 
 
 def test_bdb_anota_turnos_ofizioka():

@@ -6,6 +6,13 @@ Features:
   - Per-stanza packing (``--per-stanza``, default) or full-poem mode.
   - Auto-infers canonical ``[NEURRIA]`` and ``meter_key`` via calibrated
     :func:`src.bertso_eval.infer_meter` when source metadata lacks a meter.
+  - Meter/line-count consistency: when the source label implies ``N`` lines,
+    consecutive short fragments are merged (transcribers often insert
+    ``[TXANDA]`` mid-bertso), ``k*N``-line fragments are split, ``N+1``-line
+    units are repaired by dropping the single offending line, parenthetical
+    stage notes are removed, and anything that still does not line up is
+    re-labelled by ``infer_meter`` or marked ``unknown``. A ``[NEURRIA]`` header
+    therefore never contradicts ``[LERROAK]``.
   - Injects automatic Chain-of-Rhyme planning ``[OINAK: w1, w2, ...]`` followed
     by ``[BERTSOA]`` so SFT, RFT, GRPO, and O(1) guided decoding share the exact
     same prompt/completion boundary.
@@ -15,15 +22,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.bertso_eval import (  # noqa: E402
     METER_DISPLAY,
+    METER_PATTERNS,
     extract_rhyme_words,
     infer_meter,
     normalize_meter_name,
     split_stanzas,
+    syllable_distance,
 )
 
 RAW_FILE = "data/bertsos_raw.jsonl"
@@ -31,6 +41,8 @@ OUT_BIN = "data/bertsos.bin"
 OUT_MANIFEST = "data/bertsos_manifest.jsonl"
 EOS = b"\n\n<|endoftext|>\n\n"
 _BAD_MARKERS = ("Neurria:", "Kokapena:", "XDZ - Xenpelar")
+# Parenthetical-only stage notes such as "(O. Iguarani buruz)" or "(txistulariak)"
+_PAREN_LINE_RE = re.compile(r"^\s*\([^()]{1,80}\)\s*$")
 
 
 def is_valid_bertso_record(data: dict) -> bool:
@@ -70,6 +82,112 @@ def _format_header(data: dict, neurria_display: str,
     return header
 
 
+def _fragments(text: str) -> list[tuple[str | None, list[str]]]:
+    """Split a record into ``(txanda, lines)`` fragments, keeping short ones.
+
+    ``[TXANDA: X]`` is consumed as line 0 of its fragment (and sticks to the
+    next fragment when it stands alone). Parenthetical-only stage notes are
+    dropped from any fragment that keeps other lines.
+    """
+    out: list[tuple[str | None, list[str]]] = []
+    pending_txanda: str | None = None
+    for st in split_stanzas(text):
+        txanda = pending_txanda
+        pending_txanda = None
+        body = list(st)
+        if body and body[0].startswith("[TXANDA: ") and body[0].endswith("]"):
+            txanda = body[0][len("[TXANDA: "):-1].strip()
+            body = body[1:]
+            if not body:
+                pending_txanda = txanda
+                continue
+        kept = [ln for ln in body if not _PAREN_LINE_RE.match(ln)]
+        if kept and len(kept) < len(body):
+            body = kept
+        if body:
+            out.append((txanda, body))
+    return out
+
+
+def _assemble_units(frags: list[tuple[str | None, list[str]]], n_target: int | None
+                    ) -> list[tuple[list[str], str | None, int]]:
+    """Line fragments up with the labeled meter length ``n_target``.
+
+    Returns ``(lines, txanda, n_merged_fragments)`` units. Without a known
+    meter every fragment with >= 4 lines is one unit (legacy behaviour). With
+    ``n_target = N``: consecutive short fragments are merged across ``[TXANDA]``
+    boundaries until they reach ``N``; a fragment with ``k*N`` lines is split
+    into ``k`` units; anything else is emitted as-is and validated later.
+    """
+    units: list[tuple[list[str], str | None, int]] = []
+    if n_target is None:
+        return [(list(lines), tx, 1) for tx, lines in frags if len(lines) >= 4]
+    acc: list[str] = []
+    acc_tx: str | None = None
+    acc_n = 0
+    for tx, lines in frags:
+        if acc and len(acc) < n_target and len(acc) + len(lines) <= n_target:
+            acc.extend(lines)
+            acc_n += 1
+            if len(acc) == n_target:
+                units.append((acc, acc_tx, acc_n))
+                acc, acc_tx, acc_n = [], None, 0
+            continue
+        if acc:
+            units.append((acc, acc_tx, acc_n))
+            acc, acc_tx, acc_n = [], None, 0
+        if len(lines) >= 4 and len(lines) % n_target == 0:
+            for i in range(0, len(lines), n_target):
+                units.append((lines[i:i + n_target], tx, 1))
+        elif len(lines) < n_target:
+            acc, acc_tx, acc_n = list(lines), tx, 1
+        else:
+            units.append((lines, tx, 1))
+    if acc:
+        units.append((acc, acc_tx, acc_n))
+    return units
+
+
+def _finalize_unit(lines: list[str], src_key: str | None
+                   ) -> tuple[list[str], str, str, int]:
+    """Return ``(lines, meter_key, neurria_display, dropped_lines)``.
+
+    The source label is kept only when the unit really has ``len(pattern)``
+    lines. An ``N+1``-line unit is repaired by dropping the single line whose
+    removal makes :func:`infer_meter` agree with the source label. Otherwise
+    the unit is re-labelled by ``infer_meter`` (or marked ``unknown``), so a
+    ``[NEURRIA]`` header never contradicts ``[LERROAK]``.
+    """
+    dropped = 0
+    key = src_key
+    if key is not None:
+        n = len(METER_PATTERNS[key])
+        if len(lines) == n + 1:
+            # Repair only when ONE line is clearly the outlier: dropping it must
+            # keep the meter and maximise the number of metrically exact lines
+            # (``infer_meter`` tolerates 1 bad line, so agreement alone is ambiguous).
+            best_i, best_exact, ties = -1, -1, 0
+            for i in range(len(lines)):
+                rest = lines[:i] + lines[i + 1:]
+                if infer_meter(rest) != key:
+                    continue
+                exact = sum(syllable_distance(ln, t) == 0
+                            for ln, t in zip(rest, METER_PATTERNS[key]))
+                if exact > best_exact:
+                    best_i, best_exact, ties = i, exact, 1
+                elif exact == best_exact:
+                    ties += 1
+            if best_i >= 0 and ties == 1:
+                lines = lines[:best_i] + lines[best_i + 1:]
+                dropped = 1
+        if len(lines) != n:
+            key = None
+    if key is None:
+        key = infer_meter(lines)
+    display = METER_DISPLAY[key] if key else "Ezezaguna"
+    return lines, (key or "unknown"), display, dropped
+
+
 def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
                  out_manifest: str = OUT_MANIFEST,
                  per_stanza: bool = True,
@@ -83,6 +201,9 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
     skipped_corrupt = 0
     skipped_dup = 0
     inferred_count = 0
+    relabelled = 0
+    merged_units = 0
+    dropped_lines = 0
     current_offset = 0
 
     with open(raw_file, "r", encoding="utf-8") as f:
@@ -106,44 +227,38 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
 
             raw_neurria = str(data.get("neurria", "")).strip()
             src_meter_key = normalize_meter_name(raw_neurria)
+            n_target = len(METER_PATTERNS[src_meter_key]) if src_meter_key else None
 
             text = str(data["testua"]).strip()
-            units: list[tuple[str, list[str], list[str], str | None]] = []
+            # (body, lines, oinak, txanda, meter_key, neurria_display)
+            units: list[tuple[str, list[str], list[str], str | None, str, str]] = []
             if per_stanza:
-                pending_txanda: str | None = None
-                for st in split_stanzas(text):
-                    txanda = pending_txanda
-                    pending_txanda = None
-                    body_lines = list(st)
-                    if (body_lines and body_lines[0].startswith("[TXANDA: ")
-                            and body_lines[0].endswith("]")):
-                        txanda = body_lines[0][len("[TXANDA: "):-1].strip()
-                        body_lines = body_lines[1:]
-                        if not body_lines:
-                            pending_txanda = txanda
-                            continue
-                    if len(body_lines) < 4:
+                for lines, txanda, n_merged in _assemble_units(_fragments(text), n_target):
+                    if len(lines) < 4:
                         continue
-                    oinak = extract_rhyme_words(body_lines, even_only=True) if include_oinak else []
-                    units.append(("\n".join(body_lines), body_lines, oinak, txanda))
+                    lines, meter_key, neurria_display, dropped = _finalize_unit(
+                        lines, src_meter_key)
+                    merged_units += int(n_merged > 1)
+                    dropped_lines += dropped
+                    if meter_key != "unknown":
+                        if src_meter_key is None:
+                            inferred_count += 1
+                        elif meter_key != src_meter_key:
+                            relabelled += 1
+                    oinak = extract_rhyme_words(lines, even_only=True) if include_oinak else []
+                    units.append(("\n".join(lines), lines, oinak, txanda,
+                                  meter_key, neurria_display))
             else:
                 stanzas = split_stanzas(text)
                 first_lines = stanzas[0] if stanzas else text.splitlines()
-                oinak = (extract_rhyme_words(first_lines, even_only=True)
+                lines, meter_key, neurria_display, _ = _finalize_unit(first_lines, src_meter_key)
+                inferred_count += int(src_meter_key is None and meter_key != "unknown")
+                oinak = (extract_rhyme_words(lines, even_only=True)
                          if (include_oinak and stanzas) else [])
-                units.append((text, first_lines, oinak, None))
+                units.append((text, lines, oinak, None, meter_key, neurria_display))
 
-            for s_idx, (body, body_lines, oinak, txanda) in enumerate(units):
-                meter_key = src_meter_key
-                neurria_display = raw_neurria
-                if meter_key is None:
-                    meter_key = infer_meter(body_lines)
-                    if meter_key is not None:
-                        neurria_display = METER_DISPLAY[meter_key]
-                        inferred_count += 1
-                    else:
-                        neurria_display = "Ezezaguna"
-
+            for s_idx, (body, body_lines, oinak, txanda, meter_key,
+                        neurria_display) in enumerate(units):
                 header = _format_header(
                     data, neurria_display, oinak if include_oinak else None,
                     txanda=txanda, num_lines=len(body_lines))
@@ -177,12 +292,16 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
         "packed": len(manifest_entries),
         "unique_docs": len(seen_ids),
         "inferred_meters": inferred_count,
+        "relabelled_meters": relabelled,
+        "merged_units": merged_units,
+        "dropped_lines": dropped_lines,
         "bytes": current_offset,
         "skipped_corrupt": skipped_corrupt,
         "skipped_dup": skipped_dup,
     }
     print(f"Packed {stats['packed']} bertso units ({stats['unique_docs']} docs, "
-          f"inferred_meters={inferred_count}) into {out_bin} "
+          f"inferred_meters={inferred_count}, relabelled={relabelled}, "
+          f"merged={merged_units}, dropped_lines={dropped_lines}) into {out_bin} "
           f"({stats['bytes']} B; skipped corrupt={skipped_corrupt}, dup={skipped_dup}).")
     return stats
 
