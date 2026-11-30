@@ -219,6 +219,125 @@ def _feed_bytes(model: RetNetModel, data: bytes, states: list[torch.Tensor],
     return logits, states, pos
 
 
+def _sample_next_byte_batch(rows: torch.Tensor, temperature: float,
+                            top_p: float, gen: torch.Generator
+                            ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorised :func:`_sample_next_byte` over a ``[K, 256]`` fp32 batch.
+
+    Returns ``(byte_ids [K], log_probs [K])`` under the *untruncated* softmax,
+    exactly like the serial version (one sort/cumsum/multinomial per step).
+    """
+    log_probs = F.log_softmax(rows, dim=-1)
+    if temperature <= 0.0:
+        nxt = rows.argmax(dim=-1)
+        return nxt, log_probs.gather(-1, nxt.unsqueeze(-1)).squeeze(-1)
+    probs = F.softmax(rows / temperature, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sp, sidx = torch.sort(probs, descending=True, dim=-1)
+        cum = torch.cumsum(sp, dim=-1)
+        sp = sp.masked_fill((cum - sp) > top_p, 0.0)
+        sp = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        pick = torch.multinomial(sp, 1, generator=gen)          # [K,1]
+        nxt = sidx.gather(-1, pick).squeeze(-1)
+    else:
+        nxt = torch.multinomial(probs, 1, generator=gen).squeeze(-1)
+    return nxt, log_probs.gather(-1, nxt.unsqueeze(-1)).squeeze(-1)
+
+
+def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
+                            logits: torch.Tensor, cur_pos: int, k: int,
+                            target_syl: int, is_rhyme: bool,
+                            used_rhyme_words: list[str], target_syl_tail: str | None,
+                            max_line_bytes: int, temperature: float, top_p: float,
+                            newline_boost: float, seed: int, line_idx: int,
+                            device: torch.device) -> list[dict]:
+    """Sample ``k`` candidate lines in ONE batch (``B=k``) through ``step_recurrent``.
+
+    Model step and top-p sampling are both vectorised over the ``k`` rows, so
+    the per-byte Python/kernel overhead is paid once per step instead of once
+    per candidate. All candidates advance in lockstep; a finished candidate
+    keeps receiving a dummy ``'\\n'`` so the batch shape stays constant, and its
+    post-``'\\n'`` state/logits/position are snapshotted the moment it finishes.
+    Early abandon (``lo > target+1``) and the rhyme-gated ``'\\n'`` boost are
+    applied per row. The RNG stream depends on ``k`` (one generator per line).
+    Returns dicts with ``buf/states/logits/pos/sum_logp/abandoned``.
+    """
+    _PUNCT = (32, 44, 59, 46, 58, 33, 63)
+    K = max(1, k)
+    b_states = [s.repeat(K, 1, 1, 1) for s in states]      # [K,h,d,d]
+    b_logits = logits.repeat(K, 1, 1)                       # [K,1,256]
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed * 1000003 + line_idx * 1009)
+    bufs = [bytearray() for _ in range(K)]
+    sum_logp = [0.0] * K
+    done = [False] * K
+    abandoned = [False] * K
+    snap: list[list[torch.Tensor] | None] = [None] * K
+    snap_logits: list[torch.Tensor | None] = [None] * K
+    snap_pos = [cur_pos] * K
+    pos = cur_pos
+    for step in range(max_line_bytes):
+        rows = b_logits[:, 0, :].float().clone()            # [K,256]
+        force_newline = [False] * K
+        for c in range(K):
+            if done[c]:
+                rows[c, 10] = 50.0                          # dummy '\n' for finished rows
+                continue
+            if not bufs[c]:
+                # Prevent empty lines or premature <|endoftext|> before meter completes
+                rows[c, 10] = -1e9   # '\n'
+                rows[c, 60] = -1e9   # '<' (<|endoftext|>)
+            if (bufs[c] and bufs[c][-1] in _PUNCT) or step >= 12:
+                partial = bytes(bufs[c]).decode("utf-8", errors="ignore").strip()
+                lo, hi = syllable_range(partial)
+                if lo > target_syl + 1:
+                    # Early abandon: force line termination to keep the state consistent
+                    abandoned[c] = True
+                    done[c] = True
+                    bufs[c].append(10)
+                    rows[c, 10] = 50.0
+                    continue
+                if newline_boost > 0.0 and lo <= target_syl <= hi:
+                    can_boost = True
+                    if is_rhyme:
+                        w_cur = _last_clean_word(partial)
+                        if not w_cur or w_cur in used_rhyme_words:
+                            can_boost = False
+                        elif (target_syl_tail is not None
+                              and syllable_rhyme_tail(w_cur) != target_syl_tail):
+                            can_boost = False
+                    if can_boost:
+                        rows[c, 10] += newline_boost
+            if step == max_line_bytes - 1:
+                force_newline[c] = True
+        nxt, lp = _sample_next_byte_batch(rows, temperature, top_p, gen)
+        nxt_l = nxt.tolist()
+        lp_l = lp.tolist()
+        for c in range(K):
+            if done[c]:
+                continue
+            b_, l_ = nxt_l[c], lp_l[c]
+            if force_newline[c] and b_ != 10:
+                b_, l_ = 10, 0.0      # force line termination at the byte budget
+            bufs[c].append(b_)
+            sum_logp[c] += l_
+            if b_ == 10:
+                done[c] = True
+        bt = torch.tensor([nxt_l], dtype=torch.uint8, device=device).transpose(0, 1)
+        b_logits, b_states = model.step_recurrent(bt, b_states, pos)
+        pos += 1
+        for c in range(K):
+            if done[c] and snap[c] is None:
+                snap[c] = [s[c:c + 1].clone() for s in b_states]
+                snap_logits[c] = b_logits[c:c + 1].clone()
+                snap_pos[c] = pos
+        if all(done):
+            break
+    return [{"buf": bufs[c], "states": snap[c], "logits": snap_logits[c],
+             "pos": snap_pos[c], "sum_logp": sum_logp[c], "abandoned": abandoned[c]}
+            for c in range(K)]
+
+
 @torch.no_grad()
 def generate_guided_bertso(
     model: RetNetModel,
@@ -312,67 +431,24 @@ def generate_guided_bertso(
         for line_idx, target_syl in enumerate(pattern):
             is_rhyme = (line_idx + 1) % 2 == 0
             rhyme_slot = (line_idx - 1) // 2
+            # All K candidates for this line are generated in ONE batch (B=K), so
+            # the per-byte Python/kernel overhead of step_recurrent is paid once
+            # per step instead of once per candidate (≈K× faster line search).
+            cands = _sample_candidate_lines(
+                model, states, logits, cur_pos, max(1, num_candidates), target_syl,
+                is_rhyme, used_rhyme_words, target_syl_tail, max_line_bytes,
+                temperature, top_p, newline_boost, seed, line_idx, dev)
+            state_clones += len(cands)
             best = None
-
-            for _ in range(max(1, num_candidates)):
-                cand_states = [s.clone() for s in states]
-                state_clones += 1
-                cand_logits = logits.clone()
-                cand_pos = cur_pos
-                buf = bytearray()
-                sum_logp = 0.0
-                abandoned = False
-
-                for step_b in range(max_line_bytes):
-                    step_logits = cand_logits[0, 0].float()
-                    # Prevent empty lines or premature <|endoftext|> before meter completes
-                    if not buf:
-                        step_logits = step_logits.clone()
-                        step_logits[10] = -1e9   # '\n'
-                        step_logits[60] = -1e9   # '<' (<|endoftext|>)
-                    # Check partial progress at word boundaries for early abandon & \n boost
-                    if buf and buf[-1] in (32, 44, 59, 46, 58, 33, 63) or step_b >= 12:
-                        partial = bytes(buf).decode("utf-8", errors="ignore").strip()
-                        lo, hi = syllable_range(partial)
-                        if lo > target_syl + 1:
-                            abandoned = True
-                            break
-                        if newline_boost > 0.0 and lo <= target_syl <= hi:
-                            can_boost = True
-                            if is_rhyme:
-                                w_cur = _last_clean_word(partial)
-                                if not w_cur or w_cur in used_rhyme_words:
-                                    can_boost = False
-                                elif (target_syl_tail is not None
-                                      and syllable_rhyme_tail(w_cur) != target_syl_tail):
-                                    can_boost = False
-                            if can_boost:
-                                step_logits = step_logits.clone()
-                                step_logits[10] += newline_boost
-
-                    nxt, lp = _sample_next_byte(step_logits, temperature, top_p, gen)
-                    buf.append(nxt)
-                    sum_logp += lp
-                    bt = torch.tensor([[nxt]], dtype=torch.uint8, device=dev)
-                    cand_logits, cand_states = model.step_recurrent(
-                        bt, cand_states, cand_pos)
-                    cand_pos += 1
-                    if nxt == 10:  # '\n'
-                        break
-                else:
-                    bt = torch.tensor([[10]], dtype=torch.uint8, device=dev)
-                    cand_logits, cand_states = model.step_recurrent(
-                        bt, cand_states, cand_pos)
-                    cand_pos += 1
+            for cand in cands:
+                buf = cand["buf"]
+                cand_states, cand_logits, cand_pos = cand["states"], cand["logits"], cand["pos"]
+                sum_logp, abandoned = cand["sum_logp"], cand["abandoned"]
 
                 if abandoned:
                     # Keep abandoned candidate only as a very low-score fallback
                     if best is not None:
                         continue
-                    bt = torch.tensor([[10]], dtype=torch.uint8, device=dev)
-                    cand_logits, cand_states = model.step_recurrent(
-                        bt, cand_states, cand_pos)
-                    cand_pos += 1
 
                 try:
                     line_txt = bytes(buf).decode("utf-8").strip()
