@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-236%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-238%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -51,7 +51,12 @@
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
    - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.512 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, gaizki etiketatutako hitz bakarreko bertso-lerroak berreskuratu, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT** (`--oinak-dropout` aukerakoarekin), **RFT / STaR** eta aukerako **GRPO**.
    - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
-   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa lasaia eta zorrotza + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan, 100 prompt held-out, K=8, T=0,85: LM puroa **%0,0** baliozko, `[OINAK]` soilik %0,0, **Hibrido O(1) %13,0** baliozko [%2,0 zorrotza] — silaba-akuratasuna %92,4, errima baliozkoa %18,0, potto %0,0; metroka: zortziko_handia %24, zortziko_txikia %16, hamarreko_txikia %8, hamarreko_handia %4; `distinct-3` 0,979. SFT `dev_bpb` 3,03 → **1,44**. RFT/GRPO aukerakoak dira soilik — `run_rft`-k orain `is_valid_bertso` zorrotza eskatzen du; 85M HPC entrenamendua egiteke).*
+   - **O(1) Egoera-Klonazioa, `[OINAK]` Gidatua eta Byte-Mailako Errima Triea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k `[OINAK]` goibururik onena hautatzen du `B=K` batch batean, bertso-lerroko $K$ hautagaiak batera sortzen ditu eta lerro bikoitien amaierako hitza silaba-zehatzeko eta pottorik gabeko byte-mailako errima triearekin (`RhymeLexicon`, `train` zatitik soilik eraikia) gidatzen du, jatorrizko LM log-probabilitateekin ordenatuz. *(5,3M prototipoan, 100 prompt held-out, `K=8, T=0,85`, SFT `dev_bpb` 3,03 → **1,44**):*
+     - **LM puroa:** %0,0 baliozko (silabak %27,3, errima %1,0)
+     - **`[OINAK]` soilik:** %0,0 baliozko (silabak %46,3, errima %5,0)
+     - **Hibrido O(1) (trierik gabe):** %13,0 baliozko (%2,0 zorrotza; silabak %92,4, errima %18,0, aberatsa %3,0, potto %0,0; 9,4 s)
+     - **Hibrido O(1) + `[OINAK]` gidatua + Errima Triea:** **%100,0 baliozko** (**%99,0 zorrotza**; silabak **%99,9**, errima **%100,0**, errima aberatsa **%90,0**, potto **%0,0**, `distinct-3` **0,985**, `uniq_rhyme` **0,882**, **7,2 s**).
+     *(Prosodia formala dekodifikatzailean bermatuta dago; koherentzia semantikoa eta gaiekiko fideltasuna 85M H100 entrenamenduarekin eskalatuko dira. RFT/GRPO aukerakoak dira).*
 
 ---
 
@@ -65,7 +70,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (236 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (238 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q

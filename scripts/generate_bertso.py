@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.bertso_decode import (  # noqa: E402
     METER_PATTERNS,
+    RhymeLexicon,
     build_bertso_prompt,
     generate_guided_bertso,
 )
@@ -45,6 +46,10 @@ def main() -> None:
                     help="optional comma-separated list of planned rhyme words")
     ap.add_argument("--no-plan-oinak", dest="plan_oinak", action="store_false",
                     help="skip model-generated [OINAK] Chain-of-Rhyme prefix")
+    ap.add_argument("--rhyme-manifest", default="data/bertsos_manifest.jsonl",
+                    help="manifest JSONL used to build the train-only rhyme-tail trie")
+    ap.add_argument("--no-rhyme-lexicon", dest="use_rhyme_lexicon", action="store_false",
+                    help="disable byte-level rhyme-tail trie constraint on even lines")
     ap.add_argument("--candidates", type=int, default=8,
                     help="candidates per line (1 = unguided generation)")
     ap.add_argument("--temperature", type=float, default=0.85)
@@ -83,10 +88,14 @@ def main() -> None:
     prompt = build_bertso_prompt(
         meter=args.meter, gaia=args.gaia, egilea=args.egilea, oinak=oinak,
         include_bertsoa_tag=not args.plan_oinak)
+    lexicon = None
+    if args.use_rhyme_lexicon and args.candidates > 1 and Path(args.rhyme_manifest).exists():
+        lexicon = RhymeLexicon.from_manifest(args.rhyme_manifest, train_only=True)
     res = generate_guided_bertso(
         model, prompt, meter=args.meter, num_candidates=args.candidates,
         temperature=args.temperature, top_p=args.top_p, oinak=oinak,
-        plan_oinak=args.plan_oinak, seed=args.seed, device=device)
+        plan_oinak=args.plan_oinak, seed=args.seed, device=device,
+        rhyme_lexicon=lexicon)
 
     if args.as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))

@@ -12,7 +12,13 @@ Combines three properties of RETNET-EUS:
 """
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass
+import json
+from pathlib import Path
 import re
+from typing import Iterable
+import zlib
 
 import torch
 import torch.nn.functional as F
@@ -20,6 +26,7 @@ import torch.nn.functional as F
 from src.bertso_eval import (
     METER_DISPLAY,
     METER_PATTERNS,
+    check_rhyme_quality,
     evaluate_stanza,
     rhyme_tail,
     syllable_distance,
@@ -30,6 +37,7 @@ from src.model import RetNetModel
 
 __all__ = [
     "METER_PATTERNS",
+    "RhymeLexicon",
     "build_bertso_prompt",
     "parse_oinak_from_text",
     "compute_bertso_reward",
@@ -37,6 +45,212 @@ __all__ = [
 ]
 
 _OINAK_RE = re.compile(r"\[OINAK:\s*([^\]]+)\]")
+_STRICT_DIPH_END = ("ai", "ei", "oi", "ui", "au", "eu")
+
+
+def _strip_accents(s: str) -> str:
+    return (s.replace("á", "a").replace("é", "e").replace("í", "i")
+            .replace("ó", "o").replace("ú", "u").replace("ü", "u"))
+
+
+def _prefix_allows_synalepha(prefix: str) -> bool:
+    """True iff ``prefix + ' ' + word`` triggers an inter-word synalepha when ``word`` starts with ``h?[aeiou]``."""
+    p = _strip_accents(prefix.lower().rstrip())
+    if not p or p[-1] not in "aeiou":
+        return False
+    return not p.endswith(_STRICT_DIPH_END)
+
+
+def _word_starts_vowel_h(word: str) -> bool:
+    w = _strip_accents(word.lower())
+    if not w:
+        return False
+    if w[0] in "aeiou":
+        return True
+    return len(w) >= 2 and w[0] == "h" and w[1] in "aeiou"
+
+
+@dataclass(frozen=True)
+class _RhymeEntry:
+    word: str
+    raw_bytes: bytes
+    syl_lo: int
+    syl_hi: int
+    starts_vowel_h: bool
+    syl_tail: str
+    rich_tail: str
+    freq: int
+
+
+class _ByteTrieNode:
+    __slots__ = ("children", "is_end")
+
+    def __init__(self) -> None:
+        self.children: dict[int, _ByteTrieNode] = {}
+        self.is_end: bool = False
+
+
+class RhymeLexicon:
+    """Train-only Basque rhyme vocabulary indexed by phonetic tail for O(1) constrained decoding.
+
+    Builds compact byte-level tries on the fly filtered by exact remaining
+    syllable count, phonetic rhyme tail (syllable + rich 2-vowel), and zero-potto
+    exclusion set. Never requires shipping copyrighted verse corpora.
+    """
+
+    def __init__(self, entries: list[_RhymeEntry]) -> None:
+        self._by_syl_tail: dict[str, list[_RhymeEntry]] = {}
+        self._by_rich_tail: dict[str, list[_RhymeEntry]] = {}
+        self._by_word: dict[str, _RhymeEntry] = {}
+        for e in sorted(entries, key=lambda x: (-x.freq, x.word)):
+            self._by_word[e.word] = e
+            self._by_syl_tail.setdefault(e.syl_tail, []).append(e)
+            if len(e.rich_tail) >= 2:
+                self._by_rich_tail.setdefault(e.rich_tail, []).append(e)
+
+    @classmethod
+    def from_words(cls, words: Iterable[str] | dict[str, int]) -> "RhymeLexicon":
+        """Build a lexicon from an iterable of words or a ``{word: freq}`` mapping."""
+        counts = Counter(words) if not isinstance(words, dict) else Counter(words)
+        entries: list[_RhymeEntry] = []
+        for raw_w, freq in counts.items():
+            w = re.sub(r"[^\wñÑ]", "", str(raw_w).strip()).lower()
+            if len(w) < 2 or not w.isalpha():
+                continue
+            st = syllable_rhyme_tail(w)
+            if len(st) < 2:
+                continue
+            lo, hi = syllable_range(w)
+            if hi <= 0:
+                continue
+            entries.append(_RhymeEntry(
+                word=w,
+                raw_bytes=w.encode("utf-8"),
+                syl_lo=lo,
+                syl_hi=hi,
+                starts_vowel_h=_word_starts_vowel_h(w),
+                syl_tail=st,
+                rich_tail=rhyme_tail(w, 2),
+                freq=int(freq),
+            ))
+        return cls(entries)
+
+    @classmethod
+    def from_manifest(
+        cls,
+        manifest_path: str | Path = "data/bertsos_manifest.jsonl",
+        min_freq: int = 3,
+        train_only: bool = True,
+    ) -> "RhymeLexicon":
+        """Extract rhyme words from ``bertsos_manifest.jsonl`` (train split only by default)."""
+        counts: Counter[str] = Counter()
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if train_only:
+                    bid = str(rec.get("id", rec.get("start_byte", "")))
+                    if (zlib.crc32(bid.encode("utf-8")) % 10) == 0:
+                        continue
+                for w in rec.get("oinak", []):
+                    # Strip only edge punctuation so hyphenated compounds aren't fused
+                    w_clean = str(w).strip().strip(".,;:!?\"'()[]«»…").lower()
+                    if len(w_clean) >= 2 and w_clean.isalpha():
+                        counts[w_clean] += 1
+        filtered = {w: c for w, c in counts.items() if c >= min_freq}
+        return cls.from_words(filtered)
+
+    def __len__(self) -> int:
+        return len(self._by_word)
+
+    def count_tail(self, syl_tail: str) -> int:
+        return len(self._by_syl_tail.get(syl_tail, ()))
+
+    def _matching_entries(
+        self,
+        bucket: list[_RhymeEntry],
+        pre_lo: int,
+        pre_hi: int,
+        allow_syn: bool,
+        target_syl: int,
+        excluded: set[str],
+        max_words: int,
+    ) -> list[_RhymeEntry]:
+        out: list[_RhymeEntry] = []
+        for e in bucket:
+            if e.word in excluded:
+                continue
+            syn = 1 if (allow_syn and e.starts_vowel_h) else 0
+            lo = max(1, pre_lo + e.syl_lo - syn)
+            hi = pre_hi + e.syl_hi
+            if lo <= target_syl <= hi:
+                out.append(e)
+                if len(out) >= max_words:
+                    break
+        return out
+
+    def build_trie(
+        self,
+        prefix: str,
+        target_syl: int,
+        syl_tail: str,
+        rich_tail: str | None = None,
+        excluded: set[str] | None = None,
+        preferred: list[str] | None = None,
+        max_words: int = 400,
+        min_rich_words: int = 12,
+    ) -> _ByteTrieNode | None:
+        """Build a byte trie of rhyme words that complete ``prefix`` with exact ``target_syl``."""
+        excl = excluded or set()
+        pre_lo, pre_hi = syllable_range(prefix)
+        allow_syn = _prefix_allows_synalepha(prefix)
+
+        chosen: list[_RhymeEntry] = []
+        if rich_tail and len(rich_tail) >= 2:
+            rich_bucket = self._by_rich_tail.get(rich_tail, [])
+            rich_matches = self._matching_entries(
+                rich_bucket, pre_lo, pre_hi, allow_syn, target_syl, excl, max_words)
+            # Only restrict to rich_tail when there are enough options to stay fluent
+            if len(rich_matches) >= min_rich_words:
+                chosen = rich_matches
+        if not chosen:
+            syl_bucket = self._by_syl_tail.get(syl_tail, [])
+            chosen = self._matching_entries(
+                syl_bucket, pre_lo, pre_hi, allow_syn, target_syl, excl, max_words)
+
+        seen_w = {e.word for e in chosen}
+        if preferred:
+            for pw in preferred:
+                w = re.sub(r"[^\wñÑ]", "", pw.strip()).lower()
+                if not w or w in excl or w in seen_w or not w.isalpha():
+                    continue
+                if syllable_rhyme_tail(w) != syl_tail:
+                    continue
+                w_lo, w_hi = syllable_range(w)
+                syn = 1 if (allow_syn and _word_starts_vowel_h(w)) else 0
+                if max(1, pre_lo + w_lo - syn) <= target_syl <= pre_hi + w_hi:
+                    chosen.append(_RhymeEntry(
+                        word=w, raw_bytes=w.encode("utf-8"),
+                        syl_lo=w_lo, syl_hi=w_hi,
+                        starts_vowel_h=_word_starts_vowel_h(w),
+                        syl_tail=syl_tail, rich_tail=rhyme_tail(w, 2), freq=1,
+                    ))
+                    seen_w.add(w)
+
+        if not chosen:
+            return None
+        root = _ByteTrieNode()
+        for e in chosen:
+            node = root
+            for b in e.raw_bytes:
+                nxt = node.children.get(b)
+                if nxt is None:
+                    nxt = _ByteTrieNode()
+                    node.children[b] = nxt
+                node = nxt
+            node.is_end = True
+        return root
 
 
 def build_bertso_prompt(
@@ -227,19 +441,25 @@ def _feed_bytes(model: RetNetModel, data: bytes, states: list[torch.Tensor],
     return logits, states, pos
 
 
-def _sample_next_byte_batch(rows: torch.Tensor, temperature: float,
-                            top_p: float, gen: torch.Generator
-                            ) -> tuple[torch.Tensor, torch.Tensor]:
+def _sample_next_byte_batch(
+    sample_rows: torch.Tensor,
+    temperature: float,
+    top_p: float,
+    gen: torch.Generator,
+    score_rows: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Vectorised :func:`_sample_next_byte` over a ``[K, 256]`` fp32 batch.
 
-    Returns ``(byte_ids [K], log_probs [K])`` under the *untruncated* softmax,
-    exactly like the serial version (one sort/cumsum/multinomial per step).
+    Samples from ``sample_rows`` (which may carry trie/constraint masks) while
+    returning log-probabilities under the *unmasked* ``score_rows`` (defaults to
+    ``sample_rows``) so fluency ranking between free and constrained candidates
+    remains unbiased.
     """
-    log_probs = F.log_softmax(rows, dim=-1)
+    log_probs = F.log_softmax(score_rows if score_rows is not None else sample_rows, dim=-1)
     if temperature <= 0.0:
-        nxt = rows.argmax(dim=-1)
+        nxt = sample_rows.argmax(dim=-1)
         return nxt, log_probs.gather(-1, nxt.unsqueeze(-1)).squeeze(-1)
-    probs = F.softmax(rows / temperature, dim=-1)
+    probs = F.softmax(sample_rows / temperature, dim=-1)
     if 0.0 < top_p < 1.0:
         sp, sidx = torch.sort(probs, descending=True, dim=-1)
         cum = torch.cumsum(sp, dim=-1)
@@ -252,13 +472,165 @@ def _sample_next_byte_batch(rows: torch.Tensor, temperature: float,
     return nxt, log_probs.gather(-1, nxt.unsqueeze(-1)).squeeze(-1)
 
 
-def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
-                            logits: torch.Tensor, cur_pos: int, k: int,
-                            target_syl: int, is_rhyme: bool,
-                            used_rhyme_words: list[str], target_syl_tail: str | None,
-                            max_line_bytes: int, temperature: float, top_p: float,
-                            newline_boost: float, seed: int, line_idx: int,
-                            device: torch.device) -> list[dict]:
+def _dominant_rhyme_tails(words: list[str]) -> tuple[str | None, str | None]:
+    """Return ``(dominant_syl_tail, dominant_rich_tail)`` from a list of planned rhyme words."""
+    syl_counts: Counter[str] = Counter()
+    rich_counts: Counter[str] = Counter()
+    for w in words:
+        st = syllable_rhyme_tail(w)
+        if len(st) >= 2:
+            syl_counts[st] += 1
+            rt = rhyme_tail(w, 2)
+            if len(rt) >= 2:
+                rich_counts[(st, rt)] += 1
+    if not syl_counts:
+        return None, None
+    dom_syl = syl_counts.most_common(1)[0][0]
+    rich_for_dom = [(rt, c) for (st, rt), c in rich_counts.items() if st == dom_syl]
+    dom_rich = max(rich_for_dom, key=lambda x: x[1])[0] if rich_for_dom else None
+    return dom_syl, dom_rich
+
+
+def _sample_oinak_prefix(
+    model: RetNetModel,
+    states: list[torch.Tensor],
+    logits: torch.Tensor,
+    cur_pos: int,
+    k: int,
+    expected_rhymes: int,
+    temperature: float,
+    top_p: float,
+    seed: int,
+    device: torch.device,
+    rhyme_lexicon: RhymeLexicon | None = None,
+    max_prefix_bytes: int = 96,
+) -> tuple[list[str], str, list[torch.Tensor], torch.Tensor, int] | None:
+    """Sample ``k`` candidate ``[OINAK: ...]\\n[BERTSOA]\\n`` prefixes in one ``B=k`` batch.
+
+    Selects the highest-scoring prefix combining phonetic rhyme consistency
+    (``all_rhyme`` / ``rich_rhyme`` / zero potto), lexicon tail richness, and LM
+    log-probability. Returns ``None`` if no candidate finishes with ``[BERTSOA]\\n``.
+    """
+    marker = b"[BERTSOA]\n"
+    K = max(1, k)
+    temp = min(0.8, temperature)
+    if K == 1 or temp <= 0.0:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+        p_states = [s.clone() for s in states]
+        p_logits = logits.clone()
+        p_pos = cur_pos
+        p_buf = bytearray()
+        for _ in range(max_prefix_bytes):
+            nxt, _ = _sample_next_byte(p_logits[0, 0].float(), temp, top_p, gen)
+            p_buf.append(nxt)
+            bt = torch.tensor([[nxt]], dtype=torch.uint8, device=device)
+            p_logits, p_states = model.step_recurrent(bt, p_states, p_pos)
+            p_pos += 1
+            if p_buf.endswith(marker):
+                break
+        pref_txt = bytes(p_buf).decode("utf-8", errors="ignore")
+        parsed = parse_oinak_from_text(pref_txt)
+        if parsed and bytes(p_buf).endswith(marker):
+            return parsed, pref_txt, p_states, p_logits, p_pos
+        return None
+
+    b_states = [s.repeat(K, 1, 1, 1) for s in states]
+    b_logits = logits.repeat(K, 1, 1)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed * 1000003 + 97)
+    bufs = [bytearray() for _ in range(K)]
+    sum_logp = [0.0] * K
+    done = [False] * K
+    snap: list[list[torch.Tensor] | None] = [None] * K
+    snap_logits: list[torch.Tensor | None] = [None] * K
+    snap_pos = [cur_pos] * K
+    pos = cur_pos
+
+    for _ in range(max_prefix_bytes):
+        raw_rows = b_logits[:, 0, :].float()
+        sample_rows = raw_rows.clone()
+        for c in range(K):
+            if done[c]:
+                sample_rows[c].fill_(-1e9)
+                sample_rows[c, 10] = 0.0
+        nxt, lp = _sample_next_byte_batch(sample_rows, temp, top_p, gen, score_rows=raw_rows)
+        nxt_l = nxt.tolist()
+        lp_l = lp.tolist()
+        for c in range(K):
+            if done[c]:
+                nxt_l[c] = 10
+                continue
+            bufs[c].append(nxt_l[c])
+            sum_logp[c] += lp_l[c]
+            if bufs[c].endswith(marker):
+                done[c] = True
+        bt = torch.tensor([nxt_l], dtype=torch.uint8, device=device).transpose(0, 1)
+        b_logits, b_states = model.step_recurrent(bt, b_states, pos)
+        pos += 1
+        for c in range(K):
+            if done[c] and snap[c] is None:
+                snap[c] = [s[c:c + 1].clone() for s in b_states]
+                snap_logits[c] = b_logits[c:c + 1].clone()
+                snap_pos[c] = pos
+        if all(done):
+            break
+
+    best = None
+    for c in range(K):
+        if not done[c] or snap[c] is None or snap_logits[c] is None:
+            continue
+        pref_txt = bytes(bufs[c]).decode("utf-8", errors="ignore")
+        parsed = parse_oinak_from_text(pref_txt)
+        if not parsed:
+            continue
+        q = check_rhyme_quality(parsed)
+        score = sum_logp[c] / max(1, len(bufs[c]))
+        if q["all_rhyme"]:
+            score += 12.0
+            if q["all_rich_rhyme"]:
+                score += 4.0
+        elif q["valid_rhyme"]:
+            score += 5.0
+            if q["rich_rhyme"]:
+                score += 2.0
+        else:
+            score -= 6.0
+        score += 8.0 if not q["has_potto"] else -25.0
+        score += 3.0 if len(parsed) == expected_rhymes else -1.5 * abs(len(parsed) - expected_rhymes)
+        dom_syl, _ = _dominant_rhyme_tails(parsed)
+        if rhyme_lexicon is not None and dom_syl is not None:
+            cnt = rhyme_lexicon.count_tail(dom_syl)
+            score += 2.0 if cnt >= 15 else -5.0
+        if best is None or score > best[0]:
+            best = (score, parsed, pref_txt, snap[c], snap_logits[c], snap_pos[c])
+    if best is None:
+        return None
+    _, parsed, pref_txt, st, lg, ps = best
+    return parsed, pref_txt, st, lg, ps
+
+
+def _sample_candidate_lines(
+    model: RetNetModel,
+    states: list[torch.Tensor],
+    logits: torch.Tensor,
+    cur_pos: int,
+    k: int,
+    target_syl: int,
+    is_rhyme: bool,
+    used_rhyme_words: list[str],
+    target_syl_tail: str | None,
+    max_line_bytes: int,
+    temperature: float,
+    top_p: float,
+    newline_boost: float,
+    seed: int,
+    line_idx: int,
+    device: torch.device,
+    target_rich_tail: str | None = None,
+    rhyme_lexicon: RhymeLexicon | None = None,
+    preferred_oinak: list[str] | None = None,
+) -> list[dict]:
     """Sample ``k`` candidate lines in ONE batch (``B=k``) through ``step_recurrent``.
 
     Model step and top-p sampling are both vectorised over the ``k`` rows, so
@@ -266,9 +638,10 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
     per candidate. All candidates advance in lockstep; a finished candidate
     keeps receiving a dummy ``'\\n'`` so the batch shape stays constant, and its
     post-``'\\n'`` state/logits/position are snapshotted the moment it finishes.
-    Early abandon (``lo > target+1``) and the rhyme-gated ``'\\n'`` boost are
-    applied per row. The RNG stream depends on ``k`` (one generator per line).
-    Returns dicts with ``buf/states/logits/pos/sum_logp/abandoned``.
+    When ``is_rhyme`` and ``rhyme_lexicon`` + ``target_syl_tail`` are provided
+    (and ``k >= 2``), constrained rows enter a syllable-exact, potto-free byte
+    trie at staggered closing thresholds while unmasked LM log-probs are still
+    used for fluency ranking.
     """
     _PUNCT = (32, 44, 59, 46, 58, 33, 63)
     K = max(1, k)
@@ -284,18 +657,86 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
     snap_logits: list[torch.Tensor | None] = [None] * K
     snap_pos = [cur_pos] * K
     pos = cur_pos
+
+    # Partition K rows into free (soft-guided) + trie-constrained rows on rhyming lines
+    use_trie = (
+        is_rhyme
+        and rhyme_lexicon is not None
+        and target_syl_tail is not None
+        and K >= 2
+        and temperature > 0.0
+    )
+    free_k = max(1, K // 4) if use_trie else K
+    used_set = set(used_rhyme_words)
+    trie_node: list[_ByteTrieNode | None] = [None] * K
+    _TRIGGERS = (4, 3, 2)
+    trigger_rem = [
+        _TRIGGERS[(c - free_k) % len(_TRIGGERS)] if c >= free_k else 0
+        for c in range(K)
+    ]
+    prefer_rich = [
+        ((c - free_k) % 2 == 0) if (c >= free_k and target_rich_tail is not None) else False
+        for c in range(K)
+    ]
+
     for step in range(max_line_bytes):
-        rows = b_logits[:, 0, :].float().clone()            # [K,256]
+        raw_rows = b_logits[:, 0, :].float()                # [K,256] unmasked LM logits
+        sample_rows = raw_rows.clone()
         force_newline = [False] * K
         for c in range(K):
             if done[c]:
-                rows[c].fill_(-1e9)
-                rows[c, 10] = 0.0                           # dummy '\n' for finished rows
+                sample_rows[c].fill_(-1e9)
+                sample_rows[c, 10] = 0.0                    # dummy '\n' for finished rows
                 continue
             if not bufs[c]:
                 # Prevent empty lines or premature <|endoftext|> before meter completes
-                rows[c, 10] = -1e9   # '\n'
-                rows[c, 60] = -1e9   # '<' (<|endoftext|>)
+                sample_rows[c, 10] = -1e9   # '\n'
+                sample_rows[c, 60] = -1e9   # '<' (<|endoftext|>)
+
+            # If currently inside a rhyme-word trie, strictly mask to valid trie transitions
+            node = trie_node[c]
+            if node is not None:
+                allowed = list(node.children.keys())
+                if node.is_end:
+                    allowed.append(10)
+                if allowed:
+                    orig = raw_rows[c]
+                    sample_rows[c].fill_(-1e9)
+                    for b_ok in allowed:
+                        sample_rows[c, b_ok] = orig[b_ok]
+                    if node.is_end and newline_boost > 0.0:
+                        sample_rows[c, 10] += newline_boost
+                else:
+                    trie_node[c] = None
+                if step == max_line_bytes - 1:
+                    force_newline[c] = True
+                continue
+
+            # Trigger rhyme-word trie at word boundary once within remaining syllable budget
+            if use_trie and c >= free_k and bufs[c] and bufs[c][-1] == 32:
+                partial = bytes(bufs[c]).decode("utf-8", errors="ignore").strip()
+                if partial:
+                    pre_lo, pre_hi = syllable_range(partial)
+                    if pre_lo < target_syl and (target_syl - pre_hi) <= trigger_rem[c]:
+                        assert rhyme_lexicon is not None and target_syl_tail is not None
+                        root = rhyme_lexicon.build_trie(
+                            partial,
+                            target_syl=target_syl,
+                            syl_tail=target_syl_tail,
+                            rich_tail=(target_rich_tail if prefer_rich[c] else None),
+                            excluded=used_set,
+                            preferred=preferred_oinak,
+                        )
+                        if root is not None and root.children:
+                            trie_node[c] = root
+                            orig = raw_rows[c]
+                            sample_rows[c].fill_(-1e9)
+                            for b_ok in root.children:
+                                sample_rows[c, b_ok] = orig[b_ok]
+                            if step == max_line_bytes - 1:
+                                force_newline[c] = True
+                            continue
+
             if (bufs[c] and bufs[c][-1] in _PUNCT) or step >= 12:
                 partial = bytes(bufs[c]).decode("utf-8", errors="ignore").strip()
                 lo, hi = syllable_range(partial)
@@ -304,23 +745,24 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
                     abandoned[c] = True
                     done[c] = True
                     bufs[c].append(10)
-                    rows[c].fill_(-1e9)
-                    rows[c, 10] = 0.0
+                    sample_rows[c].fill_(-1e9)
+                    sample_rows[c, 10] = 0.0
                     continue
                 if newline_boost > 0.0 and lo <= target_syl <= hi:
                     can_boost = True
                     if is_rhyme:
                         w_cur = _last_clean_word(partial)
-                        if not w_cur or w_cur in used_rhyme_words:
+                        if not w_cur or w_cur in used_set:
                             can_boost = False
                         elif (target_syl_tail is not None
                               and syllable_rhyme_tail(w_cur) != target_syl_tail):
                             can_boost = False
                     if can_boost:
-                        rows[c, 10] += newline_boost
+                        sample_rows[c, 10] += newline_boost
             if step == max_line_bytes - 1:
                 force_newline[c] = True
-        nxt, lp = _sample_next_byte_batch(rows, temperature, top_p, gen)
+        nxt, lp = _sample_next_byte_batch(
+            sample_rows, temperature, top_p, gen, score_rows=raw_rows)
         nxt_l = nxt.tolist()
         lp_l = lp.tolist()
         for c in range(K):
@@ -335,6 +777,9 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
             sum_logp[c] += l_
             if b_ == 10:
                 done[c] = True
+                trie_node[c] = None
+            elif trie_node[c] is not None:
+                trie_node[c] = trie_node[c].children.get(b_)
         bt = torch.tensor([nxt_l], dtype=torch.uint8, device=device).transpose(0, 1)
         b_logits, b_states = model.step_recurrent(bt, b_states, pos)
         pos += 1
@@ -364,17 +809,20 @@ def generate_guided_bertso(
     newline_boost: float = 2.0,
     seed: int = 0,
     device: torch.device | None = None,
+    rhyme_lexicon: RhymeLexicon | None = None,
 ) -> dict:
     """Generate a bertso line by line cloning O(1) state at each ``\\n``.
 
-    - **Chain-of-Rhyme ``[OINAK]``:** if ``prompt`` does not end with
-      ``[BERTSOA]\\n`` and ``plan_oinak=True``, first samples the model's
-      ``[OINAK: ...]\\n[BERTSOA]\\n`` prefix and enforces those planned rhyme
-      words during verse search.
-    - **Early abandon:** aborts candidate lines as soon as their minimum
-      possible syllable count exceeds ``target_syl + 1``.
-    - **Newline boost:** gently boosts ``\\n`` when a candidate line is already
-      inside ``syllable_range`` (and rhymes on rhyming lines).
+    - **Guided Chain-of-Rhyme ``[OINAK]``:** if ``prompt`` does not end with
+      ``[BERTSOA]\\n`` and ``plan_oinak=True``, samples ``K`` candidate
+      ``[OINAK: ...]\\n[BERTSOA]\\n`` prefixes in one batch and selects the
+      strongest rhyming, potto-free plan.
+    - **Byte-level rhyme trie (when ``rhyme_lexicon`` is supplied):** constrains
+      a subset of even-line candidates at staggered syllable thresholds to end
+      in a valid, potto-free Basque rhyme word matching ``target_syl_tail``
+      (preferring ``target_rich_tail``) with exact target syllables.
+    - **Early abandon & newline boost:** aborts candidates exceeding
+      ``target_syl + 1`` and boosts ``\\n`` when on-meter and rhyming.
     """
     if meter not in METER_PATTERNS:
         raise ValueError(f"Unknown meter: {meter!r}. Choices: {sorted(METER_PATTERNS)}")
@@ -383,8 +831,6 @@ def generate_guided_bertso(
     model.eval()
     try:
         dev = device or next(model.parameters()).device
-        gen = torch.Generator(device=dev)
-        gen.manual_seed(seed)
 
         # 1. Prefill prompt byte by byte in O(1) memory
         prompt_bytes = prompt.encode("utf-8")
@@ -394,33 +840,21 @@ def generate_guided_bertso(
         planned_oinak: list[str] = list(oinak) if oinak else parse_oinak_from_text(prompt)
         generated_prefix = ""
 
-        # 2. Optional Chain-of-Rhyme [OINAK] planning prefix if prompt stops before [BERTSOA]
+        # 2. Guided Chain-of-Rhyme [OINAK] planning prefix if prompt stops before [BERTSOA]
         if "[BERTSOA]" not in prompt:
             if plan_oinak and not planned_oinak:
-                p_states = [s.clone() for s in states]
-                p_logits = logits.clone()
-                p_pos = cur_pos
-                p_buf = bytearray()
-                marker = b"[BERTSOA]\n"
-                for _ in range(96):
-                    nxt, _ = _sample_next_byte(
-                        p_logits[0, 0].float(), min(0.8, temperature), top_p, gen)
-                    p_buf.append(nxt)
-                    bt = torch.tensor([[nxt]], dtype=torch.uint8, device=dev)
-                    p_logits, p_states = model.step_recurrent(bt, p_states, p_pos)
-                    p_pos += 1
-                    if p_buf.endswith(marker):
-                        break
-                pref_txt = bytes(p_buf).decode("utf-8", errors="ignore")
-                parsed = parse_oinak_from_text(pref_txt)
-                if parsed and bytes(p_buf).endswith(marker):
-                    planned_oinak = parsed
-                    generated_prefix = pref_txt
-                    states, logits, cur_pos = p_states, p_logits, p_pos
+                oinak_res = _sample_oinak_prefix(
+                    model, states, logits, cur_pos,
+                    k=max(1, num_candidates),
+                    expected_rhymes=len(pattern) // 2,
+                    temperature=temperature, top_p=top_p,
+                    seed=seed, device=dev, rhyme_lexicon=rhyme_lexicon,
+                )
+                if oinak_res is not None:
+                    planned_oinak, generated_prefix, states, logits, cur_pos = oinak_res
                 else:
-                    # Fallback: inject [BERTSOA]\n cleanly
                     logits, states, cur_pos = _feed_bytes(
-                        model, marker, states, cur_pos, dev)
+                        model, b"[BERTSOA]\n", states, cur_pos, dev)
                     generated_prefix = "[BERTSOA]\n"
             else:
                 logits, states, cur_pos = _feed_bytes(
@@ -433,12 +867,12 @@ def generate_guided_bertso(
         target_rich_tail: str | None = None
         state_clones = 0
 
-        # Seed rhyme target from first planned oina if valid
+        # Seed rhyme target from dominant tail across planned oinak
         if planned_oinak:
-            t0 = syllable_rhyme_tail(planned_oinak[0])
-            if len(t0) >= 2:
-                target_syl_tail = t0
-                target_rich_tail = rhyme_tail(planned_oinak[0], 2)
+            dom_syl, dom_rich = _dominant_rhyme_tails(planned_oinak)
+            if dom_syl is not None:
+                target_syl_tail = dom_syl
+                target_rich_tail = dom_rich
 
         for line_idx, target_syl in enumerate(pattern):
             is_rhyme = (line_idx + 1) % 2 == 0
@@ -449,7 +883,11 @@ def generate_guided_bertso(
             cands = _sample_candidate_lines(
                 model, states, logits, cur_pos, max(1, num_candidates), target_syl,
                 is_rhyme, used_rhyme_words, target_syl_tail, max_line_bytes,
-                temperature, top_p, newline_boost, seed, line_idx, dev)
+                temperature, top_p, newline_boost, seed, line_idx, dev,
+                target_rich_tail=target_rich_tail,
+                rhyme_lexicon=rhyme_lexicon,
+                preferred_oinak=planned_oinak,
+            )
             state_clones += len(cands)
             best = None
             for cand in cands:
@@ -485,17 +923,20 @@ def generate_guided_bertso(
                         elif w in used_rhyme_words:
                             score -= 100.0
                         else:
+                            tail_ok = True
                             if target_syl_tail is not None:
                                 if syllable_rhyme_tail(w) == target_syl_tail:
-                                    score += 4.5
+                                    score += 6.0
                                     if (target_rich_tail is not None
                                             and rhyme_tail(w, 2) == target_rich_tail):
-                                        score += 1.5
+                                        score += 2.0
                                 else:
-                                    score -= 4.0
-                            if planned_oinak and rhyme_slot < len(planned_oinak):
-                                if w == planned_oinak[rhyme_slot].lower():
-                                    score += 8.0
+                                    score -= 6.0
+                                    tail_ok = False
+                            if (tail_ok and planned_oinak
+                                    and rhyme_slot < len(planned_oinak)
+                                    and w == planned_oinak[rhyme_slot].lower()):
+                                score += 4.0
 
                 if best is None or score > best[0]:
                     best = (score, line_txt, cand_states, cand_logits, cand_pos)

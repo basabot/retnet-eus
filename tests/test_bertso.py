@@ -754,3 +754,121 @@ def test_sft_oinak_dropout_and_rft_strict_valid_filter():
     assert _rft_accepts(unrhymed, min_reward=6.0) is False
     assert _rft_accepts(valid, min_reward=6.0) is True
     assert _rft_accepts(unrhymed, min_reward=6.0, allow_invalid=True) is True
+
+
+def test_rhyme_lexicon_trie_exact_syllables_synalepha_and_zero_potto(tmp_path):
+    """RhymeLexicon builds exact-syllable potto-free byte tries (incl. synalepha and UTF-8) and excludes dev split."""
+    import zlib
+    from src.bertso_decode import (
+        RhymeLexicon,
+        _dominant_rhyme_tails,
+        _prefix_allows_synalepha,
+        _word_starts_vowel_h,
+    )
+    from src.bertso_eval import syllable_distance, syllable_range, syllable_rhyme_tail
+
+    # 1. Exact O(1) synalepha arithmetic matches full syllable_range(prefix + ' ' + word)
+    prefixes = [
+        "hor egiten naiz",       # ends in consonant
+        "etxe handia eta",       # ends in single vowel (synalepha allowed)
+        "nik nahi dut beti",     # ends in single vowel
+        "gure zelai",            # ends in strict diphthong 'ai' (no synalepha)
+        "horrela da,",           # ends in punctuation (no synalepha)
+    ]
+    words = ["saiatu", "ukatu", "hondatu", "aldatu", "azaña", "etxera", "aurrera", "harri"]
+    for pref in prefixes:
+        p_lo, p_hi = syllable_range(pref)
+        allow_syn = _prefix_allows_synalepha(pref)
+        for w in words:
+            w_lo, w_hi = syllable_range(w)
+            syn = 1 if (allow_syn and _word_starts_vowel_h(w)) else 0
+            assert (max(1, p_lo + w_lo - syn), p_hi + w_hi) == syllable_range(f"{pref} {w}")
+
+    # 2. Trie contains ONLY exact-syllable, non-excluded words with matching tail (incl. UTF-8 'ñ')
+    lex = RhymeLexicon.from_words(["saiatu", "nekatu", "ukatu", "topatu", "hondatu", "azaña", "etxera"])
+    trie = lex.build_trie(
+        "hor egiten naiz", target_syl=8, syl_tail="tu",
+        excluded={"saiatu"}, max_words=50,
+    )
+    assert trie is not None
+
+    def _collect(node, acc=b""):
+        res = []
+        if node.is_end:
+            res.append(acc.decode("utf-8"))
+        for b, ch in node.children.items():
+            res.extend(_collect(ch, acc + bytes([b])))
+        return res
+
+    found = set(_collect(trie))
+    assert "saiatu" not in found       # excluded (zero potto)
+    assert "etxera" not in found       # wrong tail
+    assert {"nekatu", "ukatu", "topatu", "hondatu"}.issubset(found)
+    for w in found:
+        assert syllable_rhyme_tail(w) == "tu"
+        assert syllable_distance(f"hor egiten naiz {w}", 8) == 0
+
+    # 3. Dominant tail picks mode over an inconsistent [OINAK] plan
+    dom_syl, dom_rich = _dominant_rhyme_tails(["malko", "saiatu", "nekatu", "ukatu"])
+    assert dom_syl == "tu" and dom_rich == "atu"
+
+    # 4. train_only=True excludes dev split records (crc32(id) % 10 == 0)
+    dev_id = next(f"doc-{i}" for i in range(100) if zlib.crc32(f"doc-{i}".encode()) % 10 == 0)
+    trn_id = next(f"doc-{i}" for i in range(100) if zlib.crc32(f"doc-{i}".encode()) % 10 != 0)
+    man = tmp_path / "man.jsonl"
+    man.write_text("\n".join([
+        json.dumps({"id": dev_id, "oinak": ["devonlykopa", "devonlykopa"]}),
+        json.dumps({"id": trn_id, "oinak": ["trainword", "trainword"]}),
+    ]) + "\n", encoding="utf-8")
+    lex_tr = RhymeLexicon.from_manifest(man, min_freq=1, train_only=True)
+    assert len(lex_tr) == 1
+    assert lex_tr.count_tail(syllable_rhyme_tail("trainword")) == 1
+    assert lex_tr.count_tail(syllable_rhyme_tail("devonlykopa")) == 0
+
+
+def test_guided_decoding_with_rhyme_lexicon_keeps_state_synced():
+    """generate_guided_bertso with RhymeLexicon runs cleanly offline and keeps state/buf synced."""
+    import torch
+    from src.bertso_decode import (
+        RhymeLexicon,
+        _feed_bytes,
+        _sample_candidate_lines,
+        build_bertso_prompt,
+        generate_guided_bertso,
+    )
+    from src.model import ModelConfig, build_model
+
+    torch.manual_seed(0)
+    m = build_model(ModelConfig(
+        hidden_dim=32, num_layers=1, num_heads=4, ffn_dim=64,
+        max_seq_len=256, retention_mode="gated",
+    )).float().eval()
+    dev = torch.device("cpu")
+    lex = RhymeLexicon.from_words(["saiatu", "nekatu", "ukatu", "topatu", "bukatu", "geratu"])
+
+    # Verify trie-constrained candidate state matches exact _feed_bytes(buf)
+    states = m.init_recurrent_states(1, dev)
+    logits, states, cur_pos = _feed_bytes(m, b"[BERTSOA]\nhor egiten naiz ", states, 0, dev)
+    # Trigger immediately by starting with a space at syllable 5 (rem=3)
+    cands = _sample_candidate_lines(
+        m, states, logits, cur_pos, k=4, target_syl=8, is_rhyme=True,
+        used_rhyme_words=["saiatu"], target_syl_tail="tu", max_line_bytes=16,
+        temperature=0.8, top_p=0.9, newline_boost=2.0, seed=3, line_idx=1,
+        device=dev, target_rich_tail="atu", rhyme_lexicon=lex,
+    )
+    for c in cands:
+        assert c["buf"][-1] == 10
+        ref_logits, ref_states, ref_pos = _feed_bytes(
+            m, bytes(c["buf"]), [s.clone() for s in states], cur_pos, dev)
+        assert c["pos"] == ref_pos
+        assert (c["states"][0] - ref_states[0]).abs().max().item() < 1e-5
+        assert (c["logits"] - ref_logits).abs().max().item() < 1e-5
+
+    # Full guided generation with guided [OINAK] batch + lexicon runs cleanly
+    prompt = build_bertso_prompt(meter="kopla_handia", gaia="Negua")
+    res = generate_guided_bertso(
+        m, prompt, meter="kopla_handia", num_candidates=4, max_line_bytes=24,
+        temperature=0.85, seed=0, rhyme_lexicon=lex,
+    )
+    assert len(res["lines"]) == 4
+    assert "is_strict_valid_bertso" in res

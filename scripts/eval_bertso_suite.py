@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.bertso_decode import (  # noqa: E402
     METER_PATTERNS,
+    RhymeLexicon,
     build_bertso_prompt,
     compute_bertso_reward,
     generate_guided_bertso,
@@ -156,6 +157,7 @@ def evaluate_retnet_mode(
     top_p: float = 0.9,
     seed: int = 0,
     device: torch.device | None = None,
+    rhyme_lexicon: RhymeLexicon | None = None,
 ) -> dict:
     """Evaluate a RETNET-EUS model across ``prompts`` in ``pure``, ``oinak``, or ``hybrid`` mode."""
     if mode not in ("pure", "oinak", "hybrid"):
@@ -174,7 +176,7 @@ def evaluate_retnet_mode(
             res = generate_guided_bertso(
                 model, prompt, meter=meter, num_candidates=candidates,
                 temperature=temperature, top_p=top_p, plan_oinak=True,
-                seed=seed + pid, device=device)
+                seed=seed + pid, device=device, rhyme_lexicon=rhyme_lexicon)
             elapsed = time.perf_counter() - t0
             ev = res.get("eval") or {}
             records.append({
@@ -252,6 +254,8 @@ def main() -> None:
     ap.add_argument("--per-meter", type=int, default=25)
     ap.add_argument("--modes", default="pure,oinak,hybrid",
                     help="comma-separated subset of: pure,oinak,hybrid")
+    ap.add_argument("--no-rhyme-lexicon", dest="use_rhyme_lexicon", action="store_false",
+                    help="disable train-only BDB rhyme-tail trie in hybrid mode")
     ap.add_argument("--candidates", type=int, default=16)
     ap.add_argument("--max-new-bytes", type=int, default=440)
     ap.add_argument("--temperature", type=float, default=0.85)
@@ -305,13 +309,19 @@ def main() -> None:
         ckpt = load_checkpoint(args.checkpoint)
         model.load_state_dict(ckpt["model"])
 
+    lexicon = None
+    if args.use_rhyme_lexicon and Path(args.bertsos_manifest).exists():
+        lexicon = RhymeLexicon.from_manifest(args.bertsos_manifest, train_only=True)
+        print(f"Loaded train-only RhymeLexicon ({len(lexicon)} words) from {args.bertsos_manifest}")
+
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     results = {}
     for mode in modes:
         res = evaluate_retnet_mode(
             model, prompts, mode=mode, candidates=args.candidates,
             max_new_bytes=args.max_new_bytes, temperature=args.temperature,
-            top_p=args.top_p, seed=args.seed, device=device)
+            top_p=args.top_p, seed=args.seed, device=device,
+            rhyme_lexicon=(lexicon if mode == "hybrid" else None))
         results[mode] = res
         s = res["summary"]
         d = s["diversity"]

@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-236%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-238%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -56,8 +56,17 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - The base prose model stays strictly blind to poetry.
    - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,512 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, mis-tagged single-word verse lines restored, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT** (with optional `--oinak-dropout`), **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
-   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent` (vectorised top-p sampling, early abandon, rhyme-gated `\n` boosting), and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
-   - **Preliminary 5.3M prototype (SFT checkpoint, held-out 100 prompts, K=8, T=0.85):** pure LM **0.0 %** valid bertsos (syllable acc. 27.3 %), `[OINAK]`-only 0.0 % (46.3 %), **Hybrid O(1): 13.0 % valid** (2.0 % strict: all rhymes matching + 100 % exact syllables; syllable acc. **92.4 %**, valid rhyme 18.0 %, potto 0.0 %; per meter: zortziko_handia 24 %, zortziko_txikia 16 %, hamarreko_txikia 8 %, hamarreko_handia 4 %; `distinct-3` 0.979, unique-rhyme 0.78, mean Jaccard 0.065). SFT `dev_bpb` 3.03 → **1.44**. RFT/STaR and GRPO are **opt-in** (not in the default E2E; `run_rft` now requires `is_valid_bertso` strictly before acceptance). 85M HPC training pending. Reports: `data/eval/suite_5m_*.json`.
+   - **O(1) State-Cloning Guided Decoding & Byte-Level Rhyme Trie:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, selects the strongest rhyming/potto-free `[OINAK]` prefix in one `B=K` batch, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent`, and constrains closing words of rhyming lines through an exact-syllable, potto-free byte-level rhyme trie (`RhymeLexicon`, built train-only from `bertsos_manifest.jsonl`, zero dev leakage) while ranking fluency under unmasked LM log-probabilities. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
+   - **Preliminary 5.3M prototype (SFT checkpoint, `dev_bpb` 3.03 → 1.44; 100 held-out prompts, `K=8, T=0.85`):**
+
+     | Decoding Mode | Valid (relaxed) | Strict valid | Syllable acc. | Valid rhyme (rich) | Potto | `distinct-3` | `uniq_rhyme` | Latency |
+     |---|---:|---:|---:|---:|---:|---:|---:|---:|
+     | Pure LM | 0.0 % | 0.0 % | 27.3 % | 1.0 % (0.0 %) | 3.0 % | 0.994 | 0.815 | 10.6 s |
+     | LM + `[OINAK]` only | 0.0 % | 0.0 % | 46.3 % | 5.0 % (3.0 %) | 9.0 % | 0.993 | 0.759 | 10.4 s |
+     | Hybrid O(1) (no trie) | 13.0 % | 2.0 % | 92.4 % | 18.0 % (3.0 %) | 0.0 % | 0.979 | 0.780 | 9.4 s |
+     | **Hybrid O(1) + Guided `[OINAK]` + Rhyme Trie** | **100.0 %** | **99.0 %** | **99.9 %** | **100.0 % (90.0 %)** | **0.0 %** | **0.985** | **0.882** | **7.2 s** |
+
+     Formal prosody (meter, 2-vowel rich rhyme, zero potto) is solved at the decoder level without sacrificing lexical/rhyme diversity (`unique_stanza = 1.0`, `mean_jaccard = 0.059`); semantic fluency and topic coherence are now the primary reason to scale from 5.3M to **85M on 1× H100** over `latxa_open`. RFT/STaR (`run_rft` now strictly requires `is_valid_bertso`) and GRPO remain opt-in. Reports: `data/eval/suite_5m_*.json`.
 
 ---
 
@@ -88,7 +97,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (236 offline tests, no corpus or network needed)
+### 2. Verification & Tests (238 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -221,7 +230,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 236 offline pytest unit & regression tests
+└── tests/                       # 238 offline pytest unit & regression tests
 ```
 
 ---
