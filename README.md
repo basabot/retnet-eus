@@ -1,13 +1,13 @@
-# RETNET-EUS — Token-Free Byte-Level RetNet / GLA Small Language Model (SLM) for Basque
+# RETNET-EUS — Token-Free Byte-Level RetNet / GLA / Gated DeltaNet SLM for Basque
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-221%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-226%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
-Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameters)** for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)** and **Gated Linear Attention (GLA)** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline** and a downstream **Bertsolarismo** (improvised Basque verse) SFT + GRPO (RLVR) + O(1) guided decoding suite.
+Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameters)** for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)**, **Gated Linear Attention (GLA)**, and **Gated DeltaNet** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline**, an external **Hugging Face upper-bound evaluator** (`HiTZ/Latxa-Qwen3.5-2B`), and a downstream **Bertsolarismo** (improvised Basque verse) SFT + RFT/GRPO + O(1) state-cloning guided decoding suite.
 
 ---
 
@@ -31,27 +31,32 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - Audited directly with `src/audit.py`: **0.05%** LID contamination (`1/2,000` paragraphs with `top_label != eu`, mean `p(eu) = 0.912`); MinHash LSH (`J >= 0.8`) identified **947** cross-source `euscrawl-v2 ↔ zelaihandi` near-duplicates in `dev` (`5.70%`), which were removed to yield **15,680** clean dev documents (**38.52 MB**) with **0.000%** dev↔train near-duplicate leakage (`corpus_train.bin` **3.835 GB** / `corpus_dev.bin` **38.52 MB** across `crawl`, `prensa`, `wiki`, `parlamento`).
    - Streamed directly via `numpy.memmap` (`uint8`) — never loaded into RAM. *(Legacy Phase 1 multi-source scraping + MinHash dedup pipeline remains available for private research corpora).*
 
-3. **Architecture & Training Recipe (~85M scale):**
+3. **Architecture, Data Regime & Training Recipe (~85M scale):**
 
-   | Parameter | RetNet `fixed` | RetNet `gated` (GLA) | Baseline BPE Transformer |
-   |---|---:|---:|---:|
-   | `hidden_dim` ($D$) | 768 | 768 | 768 |
-   | `num_layers` ($L$) | 12 | 12 | 12 |
-   | `num_heads` ($h$) | 12 | 12 | 12 |
-   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 2048 |
-   | **Non-embedding params** | **84,964,608** | **85,075,344** | **84,953,856** |
-   | **Total params** | **85,173,504** | **85,284,240** | **109,529,856** (32k tied) |
+   | Parameter | RetNet `fixed` | RetNet `gated` (GLA) | Gated DeltaNet (`delta`) | Baseline BPE Transformer |
+   |---|---:|---:|---:|---:|
+   | `hidden_dim` ($D$) | 768 | 768 | 768 | 768 |
+   | `num_layers` ($L$) | 12 | 12 | 12 | 12 |
+   | `num_heads` ($h$) | 12 | 12 | 12 | 12 |
+   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 1792 | 2048 |
+   | **Non-embedding params** | **84,964,608** | **85,075,344** | **85,186,080** | **84,953,856** |
+   | **Total params** | **85,173,504** | **85,284,240** | **85,394,976** | **109,529,856** (32k tied) |
 
+   - **Data Regime:** Unlike English SLMs trained on 600B–4T tokens, open Basque text is ~4–6B tokens total (~0.8B BPE tokens in our strict open-commercial corpus → 2–3 epochs ≈ 20–28 tokens/param at 85M). The methodological reference regime is **BabyLM / H-Net++** (small-data, morphologically rich language): high local fluency and formal structure rather than broad encyclopedic recall — well-suited to structured verse.
    - **Input (`BitLevelProjection`):** decomposes each `uint8` byte into 8 `fp32` bits -> `Linear(8, 2D, bias=False)` + SwiGLU (an optional `input_layer="embedding"` arm exists solely for paired A/B ablation).
-   - **Retention (`src/model.py`):** byte-calibrated multi-scale decay $\gamma_h = 1 - 2^{-7-h}$ (fast head half-life ≈ 88 bytes), per-head `GroupNorm` (`RMSNorm` in fp32, no bias), Swish output gate, `QK-Norm`, and optional **Gated Retention / GLA** (`--retention-mode gated`) with input-dependent decay initialized at $\gamma_h$. All four forms (**parallel**, **chunkwise**, **recurrent**, and **O(1) incremental `step_recurrent`**) are verified equivalent (`max_err < 1e-4`).
+   - **Linear Recurrence (`src/model.py`):** byte-calibrated multi-scale decay $\gamma_h = 1 - 2^{-7-h}$ (fast head half-life ≈ 88 bytes), per-head `GroupNorm` (`RMSNorm` in fp32, no bias), Swish output gate, `QK-Norm`, and three selectable recurrence modes:
+     - `--retention-mode fixed`: classic RetNet multi-scale $\gamma_h$;
+     - `--retention-mode gated`: **GLA** data-dependent decay initialized at $\gamma_h$;
+     - `--retention-mode delta`: **Gated DeltaNet** (unit L2-normalized Q/K + data-dependent decay $\alpha_t$ + delta-rule write gate $\beta_t$, exact WY chunkwise solve + optional `fla.ops.gated_delta_rule`).
+     All execution forms (**parallel/WY chunkwise**, **recurrent**, and **O(1) incremental `step_recurrent`**) are verified mathematically equivalent (`max_err < 1e-4` in fp32).
    - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O and 1D norms) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
-   - **Fair Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`) and `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`) compare both models in exact **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
+   - **Fair & External Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`), `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`), and `scripts/eval_hf_bpb.py` compare our byte-level models, our matched 32k BPE baseline, and external pretrained upper bounds (e.g., `HiTZ/Latxa-Qwen3.5-2B`) in exact UTF-8 **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
 
-4. **Bertsolarismo (Phase 3 — Calibrated Verifier & 5.3M Prototype Validation):**
+4. **Bertsolarismo (Phase 3 — Calibrated Verifier, Pure-vs-Hybrid Suite & 5.3M Validation):**
    - The base prose model stays strictly blind to poetry.
-   - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **48,351 stanzas / 27.35 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR**, and optional **GRPO**.
+   - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **48,351 stanzas / 27.94 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]`, and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
-   - Because RetNet's full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones the state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines, and commits only the best valid line. *(Preliminary 5.3M prototype validated: SFT `dev_bpb` 3.02 → 1.48 monotonic with 91.7% guided RFT pass rate; 85M HPC training pending).*
+   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines, and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (reporting formal validity rate, prosody accuracy, and `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`. *(Preliminary 5.3M prototype validated: SFT `dev_bpb` 3.02 → 1.48 monotonic with 91.7% guided RFT pass rate; 85M HPC training pending).*
 
 ---
 
@@ -63,7 +68,7 @@ flowchart LR
     B --> C["corpus_train.bin (3.84 GB)\ncorpus_dev.bin (38.5 MB)"]
     C --> D["ByteDataset (memmap)\nuint8 [B, L]"]
     D --> E["BitLevelProjection\n8 bits -> SwiGLU"]
-    E --> F["12x RetNet / GLA Blocks\nRoPE + QK-Norm + GroupNorm + Swish"]
+    E --> F["12x RetNet / GLA / DeltaNet\nRoPE + QK-Norm + GroupNorm + Swish"]
     F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
     C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
     F --> I["Phase 3: Bertsolarismo\nSFT [OINAK] + RFT / GRPO"]
@@ -82,7 +87,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (221 offline tests, no corpus or network needed)
+### 2. Verification & Tests (226 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -115,14 +120,24 @@ Run in strict order (each stage validates the next):
 # 3. Paired A/B ablation (BitLevelProjection vs nn.Embedding, 2 seeds x 2000 steps)
 .venv/bin/python scripts/ab_input_layer.py --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096
 
-# 4. Main RetNet / GLA training run (2-3 epochs over corpus_train.bin)
-.venv/bin/python scripts/train.py --retention-mode fixed --optimizer muon --scheduler wsd \
-    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing
+# 4. Main RetNet / GLA / Gated DeltaNet training run (2-3 epochs over latxa_open)
+.venv/bin/python scripts/train.py --retention-mode delta --optimizer muon --scheduler wsd \
+    --corpus-path data/corpus/latxa_open/corpus_train.bin \
+    --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
+    --dev-manifest-path data/corpus/latxa_open/manifest_dev.jsonl \
+    --split-stats-path data/corpus/latxa_open/split_stats.json \
+    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing --use-fla
 
 # 5. Fair BPE Transformer baseline in parallel (same stratified corpus_dev.bin in bits/byte)
 .venv/bin/python scripts/train_bpe_tokenizer.py --mb 200 --vocab 32000
 .venv/bin/python scripts/train_bpe_baseline.py --max-steps 50000 --batch-size 8 \
     --grad-accum 2 --gradient-checkpointing
+
+# 6. Phase 3 Pure-vs-Hybrid evaluation & external HF upper bound (Latxa-Qwen3.5-2B)
+.venv/bin/python scripts/eval_bertso_suite.py --checkpoint data/checkpoints_bertso/bertso_sft_best.pt \
+    --prompts-file data/eval/bertso_prompts_100.json --modes pure,oinak,hybrid --candidates 16
+.venv/bin/python scripts/eval_hf_bpb.py --model HiTZ/Latxa-Qwen3.5-2B \
+    --prompts-file data/eval/bertso_prompts_100.json
 ```
 
 ---
@@ -137,30 +152,43 @@ Run in strict order (each stage validates the next):
 ├── requirements.txt             # AGPL-3.0-compatible Python dependencies
 ├── .github/workflows/ci.yml     # Automated offline pytest CI (Python 3.12)
 ├── src/
-│   ├── model.py                 # RetNet / GLA byte-level graph (4 equivalent modes + O(1) generate)
+│   ├── model.py                 # Byte-level RetNet / GLA / Gated DeltaNet (chunkwise WY + O(1) recurrent)
 │   ├── optim.py                 # Pure-PyTorch hybrid Muon + AdamW optimizer
 │   ├── train.py                 # Mixed-precision training loop, WSD/Cosine, z-loss, stratified dev eval
 │   ├── dataloader.py            # memmap ByteDataset, curriculum sampler & O(1) resume offset
 │   ├── evalstrat.py             # Deterministic stratified dev bits/byte evaluator
 │   ├── bpe_baseline.py          # Non-embedding-matched BPE Transformer + exact bpb evaluator
-│   ├── bertso_eval.py           # Deterministic Basque syllable, phonetic rhyme & potto engine
+│   ├── bertso_eval.py           # Deterministic Basque prosody verifier & diversity/suite metrics
 │   ├── bertso_decode.py         # O(1) state-cloning line-guided bertso decoder & RLVR reward
 │   └── ...                      # Phase 1 extraction, validation, MinHash dedup & corpus packing
 ├── scripts/
 │   ├── build_latxa.py           # Streaming open-license Latxa v2 corpus builder (HF-publishable)
-│   ├── train.py                 # Base RetNet / GLA training CLI
+│   ├── train.py                 # Base RetNet / GLA / Gated DeltaNet training CLI
 │   ├── train_bpe_tokenizer.py   # Train-only 32k ByteLevel BPE tokenizer
 │   ├── train_bpe_baseline.py    # Baseline BPE Transformer training CLI
 │   ├── overfit_smoke.py         # Fast overfit gate
 │   ├── mfu_probe.py             # Chunk-size throughput & MFU benchmark
 │   ├── ab_input_layer.py        # Paired bits vs. embedding A/B launcher
 │   ├── generate.py              # O(1) byte-by-byte prose generation CLI
-│   ├── finetune_bertsos.py      # Phase 3 SFT (masked header + [OINAK]) & GRPO (RLVR)
+│   ├── finetune_bertsos.py      # Phase 3 SFT (masked header + [LERROAK] + [OINAK]), RFT & GRPO
 │   ├── generate_bertso.py       # Phase 3 O(1) line-guided bertso generation CLI
+│   ├── eval_bertso_suite.py     # Phase 3 Pure LM vs [OINAK] vs Hybrid O(1) + diversity benchmark
+│   ├── eval_hf_bpb.py           # External HF CausalLM upper-bound evaluator (BPB + Bertso suite)
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 221 offline pytest unit & regression tests
+└── tests/                       # 226 offline pytest unit & regression tests
 ```
+
+---
+
+## Related Work & References
+
+RETNET-EUS builds on and learns from the following open research lines:
+
+- **Linear Recurrence & Optimization:** RetNet (Sun et al., [arXiv:2307.08621](https://arxiv.org/abs/2307.08621)), Gated Linear Attention (Yang et al., ICML 2024), **Gated DeltaNet** (Yang, Kautz & Hatamizadeh, ICLR 2025, [arXiv:2412.06464](https://arxiv.org/abs/2412.06464) · [`NVlabs/GatedDeltaNet`](https://github.com/NVlabs/GatedDeltaNet) · [`flash-linear-attention`](https://github.com/fla-org/flash-linear-attention)), and scalable **Muon** optimization (Jordan et al., 2024–2025, [arXiv:2502.16982](https://arxiv.org/abs/2502.16982)).
+- **Tokenizer-Free / Byte-Level SLMs:** ByT5 ([arXiv:2105.13626](https://arxiv.org/abs/2105.13626)), Byte Latent Transformer / BLT (Meta, ACL 2025, [arXiv:2412.09871](https://arxiv.org/abs/2412.09871)), and **H-Net++** ([arXiv:2508.05628](https://arxiv.org/abs/2508.05628), small-data tokenizer-free modeling in a morphologically rich language — our closest methodological peer).
+- **Basque LLMs & Corpora:** **Latxa** & `HiTZ/latxa-corpus-v2` / `HiTZ/Latxa-Qwen3.5-2B` (HiTZ Center / IXA, UPV/EHU, [arXiv:2403.20266](https://arxiv.org/abs/2403.20266)); earlier Basque computational poetry work by Agirrezabal et al. (BertsoBot, Erato).
+- **Hybrid Neural-Symbolic Poetry & Evaluation:** *LLMs Got Rhythm?* ([arXiv:2601.09631](https://arxiv.org/abs/2601.09631) — pure LM vs. hybrid phonological verifier metric), *What's the plan?* ([arXiv:2601.20164](https://arxiv.org/abs/2601.20164) — implicit rhyme planning emerges at ≥ 1B, motivating explicit `[OINAK]` planning at 85M), *Shaer* ([arXiv:2610.09756](https://arxiv.org/abs/2610.09756) — joint meter + stanza-length conditioning `[LERROAK: N]`), and *Language Models are Lazy Poets* ([arXiv:2610.24223](https://arxiv.org/abs/2610.24223) — lexical/rhyme diversity metrics to detect mode collapse).
 
 ---
 

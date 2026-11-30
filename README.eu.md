@@ -1,13 +1,13 @@
-# RETNET-EUS — Tokenik Gabeko Byte-Level RetNet / GLA Hizkuntza Eredu Txikia (SLM) Euskaraz
+# RETNET-EUS — Tokenik Gabeko Byte-Level RetNet / GLA / Gated DeltaNet SLM Euskaraz
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-221%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-226%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
-**Euskararako** hutsetik PyTorch-en eraikitako **byte mailako (tokenik gabeko) Hizkuntza Eredu Txiki (SLM, ~85M parametro)** esperimentala, **Multi-Scale Retention (RetNet)** eta **Gated Linear Attention (GLA)** arkitekturetan oinarritua — BPE tokenizatzailerik eta `nn.Embedding` taularik gabe eredu nagusian —, parekotasun justuko **BPE Transformer baseline** batekin eta **Bertsolaritzarako** (SFT + GRPO RLVR + O(1) dekodifikazio gidatua) fase osoarekin.
+**Euskararako** hutsetik PyTorch-en eraikitako **byte mailako (tokenik gabeko) Hizkuntza Eredu Txiki (SLM, ~85M parametro)** esperimentala, **Multi-Scale Retention (RetNet)**, **Gated Linear Attention (GLA)** eta **Gated DeltaNet** arkitekturetan oinarritua — BPE tokenizatzailerik eta `nn.Embedding` taularik gabe eredu nagusian —, parekotasun justuko **BPE Transformer baseline** batekin, kanpoko **Hugging Face goi-mugako ebaluatzailearekin** (`HiTZ/Latxa-Qwen3.5-2B`) eta **Bertsolaritzarako** (SFT + RFT/GRPO + O(1) dekodifikazio gidatua) fase osoarekin.
 
 ---
 
@@ -31,27 +31,27 @@
    - `src/audit.py`-rekin neurtua: **%0,05** LID kutsadura (`1/2.000` paragrafo, batez besteko `p(eu) = 0,912`); MinHash LSH-k (`J >= 0,8`) `euscrawl-v2 ↔ zelaihandi` arteko **947** ia-bikoiztu detektatu zituen `dev`-en (%5,70) eta kendu egin dira: **15.680** `dev` dokumentu garbi (**38,52 MB**) eta **%0,000** dev↔train filtrazioa (`corpus_train.bin` **3,835 GB** / `corpus_dev.bin` **38,52 MB**).
    - `numpy.memmap` bidez irakurria (`uint8`), RAMean inoiz osorik kargatu gabe.
 
-3. **Arkitektura eta Entrenamendua (~85M eskala):**
+3. **Arkitektura, Datu-Erregimena eta Entrenamendua (~85M eskala):**
 
-   | Parametroa | RetNet `fixed` | RetNet `gated` (GLA) | Baseline BPE Transformer |
-   |---|---:|---:|---:|
-   | `hidden_dim` ($D$) | 768 | 768 | 768 |
-   | `num_layers` ($L$) | 12 | 12 | 12 |
-   | `num_heads` ($h$) | 12 | 12 | 12 |
-   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 2048 |
-   | **Embedding gabeko parametroak** | **84.964.608** | **85.075.344** | **84.953.856** |
-   | **Parametroak guztira** | **85.173.504** | **85.284.240** | **109.529.856** (32k tied) |
+   | Parametroa | RetNet `fixed` | RetNet `gated` (GLA) | Gated DeltaNet (`delta`) | Baseline BPE Transformer |
+   |---|---:|---:|---:|---:|
+   | `hidden_dim` ($D$) | 768 | 768 | 768 | 768 |
+   | `num_layers` ($L$) | 12 | 12 | 12 | 12 |
+   | `num_heads` ($h$) | 12 | 12 | 12 | 12 |
+   | `ffn_dim` (SwiGLU) | 1792 | 1792 | 1792 | 2048 |
+   | **Embedding gabeko parametroak** | **84.964.608** | **85.075.344** | **85.186.080** | **84.953.856** |
+   | **Parametroak guztira** | **85.173.504** | **85.284.240** | **85.394.976** | **109.529.856** (32k tied) |
 
    - **Sarrera (`BitLevelProjection`):** `uint8` byte bakoitza 8 bitetan (`fp32`) deskonposatzen du -> `Linear(8, 2D, bias=False)` + SwiGLU (`input_layer="embedding"` adarra A/B ablazio kontrolerako soilik).
-   - **Retentzioa (`src/model.py`):** byte mailan kalibratutako $\gamma_h = 1 - 2^{-7-h}$ jaitsiera (buru azkarra ≈ 88 byte), buru bakoitzeko `GroupNorm` (`RMSNorm` fp32), Swish irteera-atea, `QK-Norm`, eta aukerako **Gated Retention / GLA** (`--retention-mode gated`) datuen araberako jaitsierarekin. Lau formak (**paraleloa**, **chunkwise**, **errekurrentea** eta **O(1) inkrementala `step_recurrent`**) matematikoki baliokideak dira (`max_err < 1e-4`).
+   - **Errekurrentzia Lineala (`src/model.py`):** byte mailan kalibratutako $\gamma_h = 1 - 2^{-7-h}$ jaitsiera (buru azkarra ≈ 88 byte), buru bakoitzeko `GroupNorm` (`RMSNorm` fp32), Swish irteera-atea, `QK-Norm`, eta hiru modu aukeragarri: `fixed` (RetNet), `gated` (GLA) eta `delta` (**Gated DeltaNet**, Q/K L2 normalizazioa + $\alpha_t$ ate-jaitsiera + $\beta_t$ delta araua, WY chunkwise zehatza + `fla.ops.gated_delta_rule`). Forma guztiak (**chunkwise**, **errekurrentea** eta **O(1) `step_recurrent`**) matematikoki baliokideak dira (`max_err < 1e-4`).
    - **Zehaztasuna eta Optimizazioa:** `fp32` master pisuak + `autocast(bf16)`, `fp32` egoera errekurrentea `s`, RoPE, `z-loss`, **Muon hibridoa** (`src/optim.py`) edo `AdamW`, **WSD** (*Warmup-Stable-Decay*) edo `Cosine`, `--compile` eta Triton `flash-linear-attention` (`--use-fla`) konexio aukerakoa.
-   - **Ebaluazio Justua:** `StratifiedDevEvaluator` eta `StratifiedBPEDevEvaluator` moduluak eredu biak **`bits/byte`** metrika zehatz berdinean konparatzen dituzte `corpus_dev.bin` leiho estratifikatu berdinetan.
+   - **Ebaluazio Justua eta Kanpoko Goi-Muga:** `StratifiedDevEvaluator`, `StratifiedBPEDevEvaluator` eta `scripts/eval_hf_bpb.py` tresnek gure byte-level ereduak, 32k BPE baselinea eta kanpoko ereduak (adib. `HiTZ/Latxa-Qwen3.5-2B`) UTF-8 **`bits/byte`** metrika zehatz berdinean konparatzen dituzte `corpus_dev.bin` leiho estratifikatu berdinetan.
 
-4. **Bertsolaritza (3. Fasea — Egiaztatzaile Kalibratua eta 5,3M Balidazioa):**
+4. **Bertsolaritza (3. Fasea — Egiaztatzaile Kalibratua, Puro-vs-Hibrido Suitea eta 5,3M Balidazioa):**
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
-   - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **48.351 estrofa / 27,35 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT**, **RFT / STaR** eta aukerako **GRPO**.
+   - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **48.351 estrofa / 27,94 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT**, **RFT / STaR** eta aukerako **GRPO**.
    - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
-   - RetNet-en egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin) eta hautagai onena hautatzen du. *(5,3M prototipoan balidatua: SFT `dev_bpb` 3,02 → 1,48 monotonikoa, %91,7 RFT gainditze-tasa; 85M HPC entrenamendua egiteke).*
+   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan balidatua: SFT `dev_bpb` 3,02 → 1,48 monotonikoa, %91,7 RFT gainditze-tasa; 85M HPC entrenamendua egiteke).*
 
 ---
 
@@ -65,7 +65,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (221 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (226 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -85,7 +85,18 @@ bash scripts/run_local_e2e.sh --afternoon
 
 ### 4. HPC Entrenamendu Sekuentzia (~85M)
 
-Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py`).
+Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py` + `eval_bertso_suite.py` + `eval_hf_bpb.py`).
+
+---
+
+## Erreferentziak eta Oinarrizko Lanak
+
+RETNET-EUS honako ikerketa eta proiektu irekietan oinarritu eta ikasi du:
+
+- **Errekurrentzia Lineala eta Optimizazioa:** RetNet ([arXiv:2307.08621](https://arxiv.org/abs/2307.08621)), Gated Linear Attention (ICML 2024), **Gated DeltaNet** (ICLR 2025, [arXiv:2412.06464](https://arxiv.org/abs/2412.06464) · [`NVlabs/GatedDeltaNet`](https://github.com/NVlabs/GatedDeltaNet) · [`flash-linear-attention`](https://github.com/fla-org/flash-linear-attention)) eta **Muon** ([arXiv:2502.16982](https://arxiv.org/abs/2502.16982)).
+- **Tokenik Gabeko Byte-Level Ereduak:** ByT5 ([arXiv:2105.13626](https://arxiv.org/abs/2105.13626)), BLT (ACL 2025, [arXiv:2412.09871](https://arxiv.org/abs/2412.09871)) eta **H-Net++** ([arXiv:2508.05628](https://arxiv.org/abs/2508.05628), datu gutxiko hizkuntza aglutinante batean byte-level eredua).
+- **Euskarazko Eredu eta Corpusak:** **Latxa**, `HiTZ/latxa-corpus-v2` eta `HiTZ/Latxa-Qwen3.5-2B` (HiTZ / IXA, EHU, [arXiv:2403.20266](https://arxiv.org/abs/2403.20266)); euskarazko poesia konputazionaleko aurrekariak (Agirrezabal et al.: BertsoBot, Erato).
+- **Poesia Hibridoa eta Ebaluazioa:** *LLMs Got Rhythm?* ([arXiv:2601.09631](https://arxiv.org/abs/2601.09631), LM puroa vs hibridoa metrika), *What's the plan?* ([arXiv:2601.20164](https://arxiv.org/abs/2601.20164), 85Mn `[OINAK]` plangintza esplizituaren beharra), *Shaer* ([arXiv:2610.09756](https://arxiv.org/abs/2610.09756), `[LERROAK: N]` baldintzatzea) eta *Language Models are Lazy Poets* ([arXiv:2610.24223](https://arxiv.org/abs/2610.24223), aniztasun-metrikak).
 
 ---
 

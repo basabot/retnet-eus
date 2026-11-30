@@ -46,8 +46,12 @@ def build_bertso_prompt(
     oinak: list[str] | None = None,
     tier: str = "1",
     include_bertsoa_tag: bool = False,
+    num_lines: int | None = None,
 ) -> str:
     """Build canonical control header aligned with ``pack_bertsos.py``.
+
+    Conditioned on both meter (``[NEURRIA]``) and explicit stanza length
+    (``[LERROAK: N]``).
 
     - If ``oinak`` is provided (or ``include_bertsoa_tag=True``), appends
       ``[OINAK: ...]`` (if given) and closes with ``[BERTSOA]\\n``.
@@ -58,6 +62,9 @@ def build_bertso_prompt(
     if egilea:
         lines.append(f"[EGILEA: {egilea}]")
     lines.append(f"[NEURRIA: {METER_DISPLAY.get(meter, meter)}]")
+    n_lines = num_lines if num_lines is not None else len(METER_PATTERNS.get(meter, ()))
+    if n_lines > 0:
+        lines.append(f"[LERROAK: {n_lines}]")
     if gaia:
         lines.append(f"[GAIA: {gaia}]")
     if oinak:
@@ -293,6 +300,7 @@ def generate_guided_bertso(
         used_rhyme_words: list[str] = []
         target_syl_tail: str | None = None
         target_rich_tail: str | None = None
+        state_clones = 0
 
         # Seed rhyme target from first planned oina if valid
         if planned_oinak:
@@ -308,6 +316,7 @@ def generate_guided_bertso(
 
             for _ in range(max(1, num_candidates)):
                 cand_states = [s.clone() for s in states]
+                state_clones += 1
                 cand_logits = logits.clone()
                 cand_pos = cur_pos
                 buf = bytearray()
@@ -428,7 +437,12 @@ def generate_guided_bertso(
             "target_syllables": pattern,
             "reward": reward_info["reward"],
             "exact_syllables": reward_info["exact_syllables"],
+            "total_lines": reward_info["total_lines"],
+            "valid_rhyme": reward_info["valid_rhyme"],
+            "rich_rhyme": reward_info["rich_rhyme"],
+            "has_potto": reward_info["has_potto"],
             "is_valid_bertso": reward_info["is_valid_bertso"],
+            "state_clones": state_clones,
             "eval": reward_info["eval"],
         }
     finally:

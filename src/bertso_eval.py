@@ -32,6 +32,8 @@ __all__ = [
     "normalize_meter_name",
     "evaluate_stanza",
     "score_bertso",
+    "compute_diversity_metrics",
+    "aggregate_bertso_results",
 ]
 
 _METER_FAMILIES: tuple[tuple[str, str, int], ...] = (
@@ -373,3 +375,111 @@ def score_bertso(bertso: dict) -> int:
     if any_poor:
         score -= 50
     return score
+
+
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-zñáéíóúü]+", text.lower())
+
+
+def compute_diversity_metrics(texts: list[str],
+                              rhyme_lists: list[list[str]] | None = None
+                              ) -> dict[str, float]:
+    """Corpus-level lexical & rhyme diversity metrics across generated stanzas.
+
+    Detects mode collapse (e.g., *Language Models are Lazy Poets*):
+      - ``distinct_1`` / ``distinct_2`` / ``distinct_3``: unique n-grams / total n-grams.
+      - ``unique_rhyme_ratio``: unique rhyme words / total rhyme word slots.
+      - ``unique_stanza_ratio``: unique normalized stanzas / total stanzas.
+      - ``mean_pairwise_jaccard``: average token-set Jaccard overlap across pairs
+        (0 = completely distinct vocabulary per stanza, 1 = identical copies).
+    """
+    all_unigrams: list[str] = []
+    all_bigrams: list[tuple[str, str]] = []
+    all_trigrams: list[tuple[str, str, str]] = []
+    token_sets: list[set[str]] = []
+    norm_stanzas: list[str] = []
+
+    for txt in texts:
+        toks = _word_tokens(txt)
+        all_unigrams.extend(toks)
+        all_bigrams.extend(zip(toks, toks[1:]))
+        all_trigrams.extend(zip(toks, toks[1:], toks[2:]))
+        token_sets.append(set(toks))
+        norm_stanzas.append(" ".join(toks))
+
+    d1 = len(set(all_unigrams)) / len(all_unigrams) if all_unigrams else 0.0
+    d2 = len(set(all_bigrams)) / len(all_bigrams) if all_bigrams else 0.0
+    d3 = len(set(all_trigrams)) / len(all_trigrams) if all_trigrams else 0.0
+    uniq_stanza = len(set(norm_stanzas)) / len(norm_stanzas) if norm_stanzas else 0.0
+
+    rhyme_words: list[str] = []
+    if rhyme_lists is not None:
+        for rl in rhyme_lists:
+            rhyme_words.extend(w.lower() for w in rl if w)
+    uniq_rhyme = len(set(rhyme_words)) / len(rhyme_words) if rhyme_words else 0.0
+
+    # Pairwise Jaccard overlap (capped at first 200 stanzas for O(1) cost)
+    capped = token_sets[:200]
+    jacc_sum = 0.0
+    pairs = 0
+    for i in range(len(capped)):
+        si = capped[i]
+        for j in range(i + 1, len(capped)):
+            sj = capped[j]
+            union = len(si | sj)
+            jacc_sum += (len(si & sj) / union) if union else 0.0
+            pairs += 1
+    mean_jacc = jacc_sum / pairs if pairs else 0.0
+
+    return {
+        "distinct_1": round(d1, 4),
+        "distinct_2": round(d2, 4),
+        "distinct_3": round(d3, 4),
+        "unique_rhyme_ratio": round(uniq_rhyme, 4),
+        "unique_stanza_ratio": round(uniq_stanza, 4),
+        "mean_pairwise_jaccard": round(mean_jacc, 4),
+    }
+
+
+def aggregate_bertso_results(records: list[dict]) -> dict:
+    """Aggregate formal validity, prosody, and diversity over evaluated stanzas.
+
+    Each record must contain ``meter``, ``text``, ``reward``, ``exact_syllables``,
+    ``total_lines``, ``is_valid_bertso``, ``valid_rhyme``, ``rich_rhyme``,
+    ``has_potto``, and optionally ``rhyme_words``, ``elapsed_s``, ``state_clones``.
+    """
+    n = len(records)
+    if n == 0:
+        return {"n": 0}
+
+    def _agg_slice(items: list[dict]) -> dict:
+        k = len(items)
+        tot_lines = sum(int(r.get("total_lines", 0)) for r in items)
+        exact_lines = sum(int(r.get("exact_syllables", 0)) for r in items)
+        out = {
+            "n": k,
+            "valid_bertso_rate": round(sum(1 for r in items if r.get("is_valid_bertso")) / k, 4),
+            "line_syllable_acc": round(exact_lines / max(1, tot_lines), 4),
+            "valid_rhyme_rate": round(sum(1 for r in items if r.get("valid_rhyme")) / k, 4),
+            "rich_rhyme_rate": round(sum(1 for r in items if r.get("rich_rhyme")) / k, 4),
+            "potto_rate": round(sum(1 for r in items if r.get("has_potto")) / k, 4),
+            "mean_reward": round(sum(float(r.get("reward", 0.0)) for r in items) / k, 4),
+        }
+        if any("elapsed_s" in r for r in items):
+            out["mean_latency_s"] = round(
+                sum(float(r.get("elapsed_s", 0.0)) for r in items) / k, 4)
+        if any("state_clones" in r for r in items):
+            out["mean_state_clones"] = round(
+                sum(int(r.get("state_clones", 0)) for r in items) / k, 2)
+        return out
+
+    overall = _agg_slice(records)
+    by_meter: dict[str, list[dict]] = {}
+    for r in records:
+        by_meter.setdefault(str(r.get("meter", "unknown")), []).append(r)
+
+    texts = [str(r.get("text", "")) for r in records]
+    rhymes = [list(r.get("rhyme_words", [])) for r in records]
+    overall["diversity"] = compute_diversity_metrics(texts, rhymes)
+    overall["per_meter"] = {m: _agg_slice(rs) for m, rs in sorted(by_meter.items())}
+    return overall

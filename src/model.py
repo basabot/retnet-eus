@@ -74,10 +74,11 @@ class ModelConfig:
     # BitLevelProjection (primary byte-level model); "embedding" uses
     # nn.Embedding(256, D) as the ablation control arm.
     input_layer: str = "bits"
-    # Stability and GLA options:
+    # Stability, GLA, and Gated DeltaNet options:
     # - qk_norm: per-head RMSNorm on Q and K after RoPE (stabilizes long bf16 runs).
-    # - retention_mode: "fixed" (standard RetNet gamma_h) or "gated" (GLA-style
-    #   data-dependent decay initialized at gamma_h).
+    # - retention_mode: "fixed" (standard RetNet gamma_h), "gated" (GLA-style
+    #   data-dependent decay initialized at gamma_h), or "delta" (Gated DeltaNet:
+    #   data-dependent decay + delta rule associative memory update).
     # - use_fla: use Triton kernels from flash-linear-attention if installed.
     qk_norm: bool = True
     retention_mode: str = "fixed"
@@ -203,9 +204,10 @@ class RetentionLayer(nn.Module):
         self.head_dim = cfg.hidden_dim // cfg.num_heads
         assert self.head_dim * self.num_heads == self.hidden_dim, \
             "hidden_dim must be divisible by num_heads"
-        if cfg.retention_mode not in ("fixed", "gated"):
+        if cfg.retention_mode not in ("fixed", "gated", "delta"):
             raise ValueError(
-                f"retention_mode must be 'fixed' or 'gated', got {cfg.retention_mode!r}")
+                "retention_mode must be 'fixed', 'gated', or 'delta', "
+                f"got {cfg.retention_mode!r}")
         self.retention_mode = cfg.retention_mode
         self.use_fla = cfg.use_fla
         # Bias-free Q, K, V, G (Swish output gate) and output projection (Sun et al., 2023).
@@ -228,8 +230,8 @@ class RetentionLayer(nn.Module):
         h_idx = torch.arange(self.num_heads, dtype=torch.float32)
         gamma = 1.0 - torch.pow(2.0, -cfg.gamma_base - h_idx / cfg.gamma_ratio)
         self._gamma = gamma  # plain attribute (fp32), not cast by .to()
-        if self.retention_mode == "gated":
-            # Data-dependent decay (GLA / Gated Retention):
+        if self.retention_mode in ("gated", "delta"):
+            # Data-dependent decay (GLA / Gated DeltaNet):
             # alpha_{h,t} = sigmoid(logit(gamma_h) + decay_proj(h_t)_h)
             # Initialized to start exactly at the byte-level gamma_h half-lives.
             self.decay_proj = nn.Linear(cfg.hidden_dim, self.num_heads, bias=False)
@@ -239,13 +241,38 @@ class RetentionLayer(nn.Module):
         else:
             self.decay_proj = None
             self.decay_bias = None
+        if self.retention_mode == "delta":
+            # Delta-rule write learning rate: beta_{h,t} = sigmoid(beta_proj(h_t)_h + beta_bias_h)
+            self.beta_proj = nn.Linear(cfg.hidden_dim, self.num_heads, bias=False)
+            nn.init.zeros_(self.beta_proj.weight)
+            self.beta_bias = nn.Parameter(torch.zeros(self.num_heads))
+        else:
+            self.beta_proj = None
+            self.beta_bias = None
 
     def _log_decay(self, h: torch.Tensor) -> torch.Tensor:
         """Data-dependent log-decay ``[B, H, L]`` in fp32 (<= 0)."""
         assert self.decay_proj is not None and self.decay_bias is not None
         with torch.amp.autocast(device_type=h.device.type, enabled=False):
-            logits = self.decay_proj(h.float()) + self.decay_bias.float().view(1, 1, -1)
+            logits = (F.linear(h.float(), self.decay_proj.weight.float())
+                      + self.decay_bias.float().view(1, 1, -1))
             return F.logsigmoid(logits).transpose(1, 2)  # [B, H, L] fp32
+
+    def _beta(self, h: torch.Tensor) -> torch.Tensor:
+        """Delta-rule learning rate ``beta in (0, 1)`` of shape ``[B, H, L]`` in fp32."""
+        assert self.beta_proj is not None and self.beta_bias is not None
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            logits = (F.linear(h.float(), self.beta_proj.weight.float())
+                      + self.beta_bias.float().view(1, 1, -1))
+            return torch.sigmoid(logits).transpose(1, 2)  # [B, H, L] fp32
+
+    def _l2_norm_qk(self, q: torch.Tensor, k: torch.Tensor
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unit L2-normalization on Q and K (required for Gated DeltaNet contraction)."""
+        with torch.amp.autocast(device_type=q.device.type, enabled=False):
+            qf = F.normalize(q.float(), p=2, dim=-1, eps=self.cfg.eps)
+            kf = F.normalize(k.float(), p=2, dim=-1, eps=self.cfg.eps)
+        return qf.to(q.dtype), kf.to(k.dtype)
 
     def _decay_mask(self, seq_len: int, device, dtype) -> torch.Tensor:
         """Causal exponential decay mask ``D [H, L, L] = tril(gamma_h^(i-j))``."""
@@ -284,6 +311,8 @@ class RetentionLayer(nn.Module):
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
+        if self.retention_mode == "delta":
+            q, k = self._l2_norm_qk(q, k)
         return h, q, k, v, B, L
 
     def _finalize(self, out: torch.Tensor, h: torch.Tensor,
@@ -301,6 +330,21 @@ class RetentionLayer(nn.Module):
     def _forward_fla(self, h: torch.Tensor, q: torch.Tensor, k: torch.Tensor,
                      v: torch.Tensor) -> torch.Tensor:
         """Optional Triton backend via flash-linear-attention (MIT)."""
+        if self.retention_mode == "delta":
+            try:
+                from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+            except ImportError as exc:
+                raise ImportError(
+                    "use_fla=True with retention_mode='delta' requires "
+                    "'flash-linear-attention' (pip install flash-linear-attention)"
+                ) from exc
+            g = self._log_decay(h).transpose(1, 2)       # [B, L, H]
+            beta = self._beta(h).transpose(1, 2)         # [B, L, H]
+            out, _ = chunk_gated_delta_rule(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                g=g, beta=beta, scale=1.0 / math.sqrt(self.head_dim),
+                use_qk_l2norm_in_kernel=False)
+            return out.transpose(1, 2)
         if self.retention_mode == "gated":
             try:
                 from fla.ops.simple_gla import chunk_simple_gla
@@ -327,8 +371,72 @@ class RetentionLayer(nn.Module):
             g=log_g, scale=1.0 / math.sqrt(self.head_dim), head_first=False)
         return out.transpose(1, 2)
 
+    def _forward_delta_chunkwise(self, h: torch.Tensor, q: torch.Tensor,
+                                 k: torch.Tensor, v: torch.Tensor,
+                                 chunk_size: int) -> torch.Tensor:
+        """Exact WY chunkwise Gated DeltaNet (Yang et al., ICLR 2025).
+
+        Mathematically identical to :meth:`forward_recurrent` and
+        :meth:`step_recurrent` for any ``chunk_size >= 1``:
+          ``S_t = alpha_t * S_{t-1} + beta_t * k_t (v_t - alpha_t * k_t^T S_{t-1})^T``
+          ``o_t = (q_t / sqrt(d))^T S_t``.
+        """
+        B, H, L, d = q.shape
+        dev, dtype = q.device, q.dtype
+        scale = 1.0 / math.sqrt(self.head_dim)
+        log_g_all = self._log_decay(h)   # [B, H, L] fp32
+        beta_all = self._beta(h)         # [B, H, L] fp32
+        s = torch.zeros(B, H, d, d, device=dev, dtype=torch.float32)
+        out_chunks: list[torch.Tensor] = []
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            for c0 in range(0, L, chunk_size):
+                c1 = min(c0 + chunk_size, L)
+                c_len = c1 - c0
+                qc = q[:, :, c0:c1].float()       # [B, H, C, d]
+                kc = k[:, :, c0:c1].float()
+                vc = v[:, :, c0:c1].float()
+                gc = log_g_all[:, :, c0:c1]       # [B, H, C]
+                bc = beta_all[:, :, c0:c1]        # [B, H, C]
+
+                csum_c = gc.cumsum(dim=-1)                                   # [B, H, C]
+                d_mask = self._gated_decay_mask(gc, torch.float32)           # [B, H, C, C] (i >= j)
+                strict_lower = torch.tril(
+                    torch.ones(c_len, c_len, device=dev, dtype=torch.bool), diagonal=-1)
+                decay_strict = d_mask.masked_fill(~strict_lower, 0.0)        # i > j only
+
+                kk = torch.matmul(kc, kc.transpose(-1, -2))                  # [B, H, C, C]
+                eye = torch.eye(c_len, device=dev, dtype=torch.float32)
+                # Unit lower triangular system (I + M) X = [rhs_w | rhs_u]
+                a_mat = eye + bc.unsqueeze(-1) * decay_strict * kk           # [B, H, C, C]
+                exp_csum = csum_c.clamp_max(0.0).exp()                       # [B, H, C]
+                rhs_w = (bc * exp_csum).unsqueeze(-1) * kc                   # [B, H, C, d]
+                rhs_u = bc.unsqueeze(-1) * vc                                # [B, H, C, d]
+                sol = torch.linalg.solve_triangular(
+                    a_mat, torch.cat([rhs_w, rhs_u], dim=-1),
+                    upper=False, unitriangular=True)
+                w_mat, u_raw = sol.chunk(2, dim=-1)                          # [B, H, C, d] each
+
+                u_eff = u_raw - torch.matmul(w_mat, s) if c0 > 0 else u_raw  # [B, H, C, d]
+                scores = torch.matmul(qc, kc.transpose(-1, -2)) * scale      # [B, H, C, C]
+                o_intra = torch.matmul(scores * d_mask, u_eff)               # [B, H, C, d]
+                if c0 > 0:
+                    o_rec = torch.matmul((qc * exp_csum.unsqueeze(-1)) * scale, s)
+                    out_chunks.append((o_intra + o_rec).to(dtype))
+                else:
+                    out_chunks.append(o_intra.to(dtype))
+
+                if c1 < L:
+                    g_end = csum_c[:, :, -1:]                                # [B, H, 1]
+                    w_in = (g_end - csum_c).clamp_max(0.0).exp().unsqueeze(-1)
+                    s = (g_end.clamp_max(0.0).exp().unsqueeze(-1) * s
+                         + torch.matmul(kc.transpose(-1, -2), u_eff * w_in))
+        return torch.cat(out_chunks, dim=2)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x [B, L, D]; parallel form (validation / short sequences / HPC).
+        if self.retention_mode == "delta":
+            return self.forward_chunkwise(x, chunk_size=self.cfg.chunk_size)
         residual = x
         h, q, k, v, B, L = self._project(x)            # [B,h,L,d] bf16
         if self.use_fla:
@@ -347,20 +455,23 @@ class RetentionLayer(nn.Module):
     def forward_recurrent(self, x: torch.Tensor) -> torch.Tensor:
         """O(1)-memory recurrent form (inference and equivalence testing).
 
-        ``s_n = alpha_n * s_{n-1} + k_n^T v_n``; ``o_n = q_n s_n``.
+        - ``fixed``/``gated``: ``s_n = alpha_n * s_{n-1} + scale * k_n^T v_n``; ``o_n = q_n s_n``.
+        - ``delta``: ``s_n = alpha_n * s_{n-1} + beta_n * k_n (v_n - alpha_n * k_n^T s_{n-1})^T``;
+          ``o_n = (scale * q_n) s_n``.
         Recurrent state ``[B, h, d, d]`` in fp32 (independent of ``N``).
         """
         residual = x
         h, q, k, v, B, L = self._project(x)
-        scale = 1.0 / math.sqrt(self.head_dim)   # matches parallel form
+        scale = 1.0 / math.sqrt(self.head_dim)   # matches parallel/chunkwise form
         s = torch.zeros(B, self.num_heads, self.head_dim, self.head_dim,
                         device=x.device, dtype=torch.float32)
         outs: list[torch.Tensor] = []
-        if self.retention_mode == "gated":
+        if self.retention_mode in ("gated", "delta"):
             alpha_all = self._log_decay(h).exp()                 # [B,H,L] fp32
         else:
             gamma = self._gamma.to(x.device, torch.float32).view(1, self.num_heads, 1, 1)
             alpha_all = None
+        beta_all = self._beta(h) if self.retention_mode == "delta" else None
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             qf, kf, vf = q.float(), k.float(), v.float()
             for n in range(L):
@@ -369,20 +480,31 @@ class RetentionLayer(nn.Module):
                 vn = vf[:, :, n, :]
                 decay = (alpha_all[:, :, n].view(B, self.num_heads, 1, 1)
                          if alpha_all is not None else gamma)
-                s = (decay * s
-                     + scale * kn.unsqueeze(-1) * vn.unsqueeze(-2))  # [B,h,d,d] fp32
-                on = torch.einsum('bhd,bhde->bhe', qn, s)        # [B,h,d] fp32
+                if beta_all is not None:
+                    s_dec = decay * s
+                    v_old = torch.einsum('bhd,bhde->bhe', kn, s_dec)
+                    bn = beta_all[:, :, n].unsqueeze(-1)         # [B,h,1]
+                    u = bn * (vn - v_old)                        # [B,h,d]
+                    s = s_dec + kn.unsqueeze(-1) * u.unsqueeze(-2)
+                    on = scale * torch.einsum('bhd,bhde->bhe', qn, s)
+                else:
+                    s = (decay * s
+                         + scale * kn.unsqueeze(-1) * vn.unsqueeze(-2))  # [B,h,d,d] fp32
+                    on = torch.einsum('bhd,bhde->bhe', qn, s)    # [B,h,d] fp32
                 outs.append(on.to(x.dtype))
         out = torch.stack(outs, dim=2)                           # [B,h,L,d]
         return self._finalize(out, h, residual)
 
     def forward_chunkwise(self, x: torch.Tensor, chunk_size: int = 64
                           ) -> torch.Tensor:
-        """O(N)-memory chunkwise form: reproduces parallel ``forward`` exactly."""
+        """O(N)-memory chunkwise form: reproduces parallel/recurrent forms exactly."""
         residual = x
         h, q, k, v, B, L = self._project(x)            # [B,h,L,d] bf16
         if self.use_fla:
             out = self._forward_fla(h, q, k, v)
+            return self._finalize(out, h, residual)
+        if self.retention_mode == "delta":
+            out = self._forward_delta_chunkwise(h, q, k, v, chunk_size)
             return self._finalize(out, h, residual)
         scale = 1.0 / math.sqrt(self.head_dim)
         dev, dtype = x.device, x.dtype
@@ -464,11 +586,13 @@ class RetentionLayer(nn.Module):
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
+        if self.retention_mode == "delta":
+            q, k = self._l2_norm_qk(q, k)
         if state is None:
             state = self.init_state(B, x_t.device)
         scale = 1.0 / math.sqrt(self.head_dim)
         with torch.amp.autocast(device_type=x_t.device.type, enabled=False):
-            if self.retention_mode == "gated":
+            if self.retention_mode in ("gated", "delta"):
                 decay = self._log_decay(h).exp().unsqueeze(-1)   # [B, H, 1, 1] fp32
             else:
                 decay = self._gamma.to(x_t.device, torch.float32).view(
@@ -476,8 +600,16 @@ class RetentionLayer(nn.Module):
             qn = q[:, :, 0, :].float()
             kn = k[:, :, 0, :].float()
             vn = v[:, :, 0, :].float()
-            new_state = decay * state.float() + scale * kn.unsqueeze(-1) * vn.unsqueeze(-2)
-            on = torch.einsum('bhd,bhde->bhe', qn, new_state).unsqueeze(2).to(x_t.dtype)
+            if self.retention_mode == "delta":
+                s_dec = decay * state.float()
+                v_old = torch.einsum('bhd,bhde->bhe', kn, s_dec)
+                beta = self._beta(h)[:, :, 0].unsqueeze(-1)      # [B, H, 1] fp32
+                u = beta * (vn - v_old)
+                new_state = s_dec + kn.unsqueeze(-1) * u.unsqueeze(-2)
+                on = (scale * torch.einsum('bhd,bhde->bhe', qn, new_state)).unsqueeze(2).to(x_t.dtype)
+            else:
+                new_state = decay * state.float() + scale * kn.unsqueeze(-1) * vn.unsqueeze(-2)
+                on = torch.einsum('bhd,bhde->bhe', qn, new_state).unsqueeze(2).to(x_t.dtype)
         return self._finalize(on, h, residual), new_state
 
 

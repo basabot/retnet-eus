@@ -392,3 +392,81 @@ def test_qk_norm_y_use_fla_failsafe():
     except ImportError:
         with pytest.raises(ImportError, match="flash-linear-attention"):
             l_fla(torch.randn(1, 8, 64))
+
+
+# ----------------------------------------------------------- Gated DeltaNet
+def test_gated_deltanet_chunkwise_recurrent_y_step_equivalentes():
+    """Gated DeltaNet: chunkwise(C=8, C=16, C=L) == forward_recurrent == step_recurrent O(1)."""
+    torch.manual_seed(7)
+    cfg = tiny_cfg(hidden_dim=32, num_layers=2, num_heads=4, ffn_dim=64,
+                   retention_mode="delta", chunk_size=16)
+    model = build_model(cfg).float().eval()
+    # Perturb decay_proj and beta_proj so alpha_t and beta_t vary dynamically per byte
+    for blk in model.blocks:
+        torch.nn.init.normal_(blk.retention.decay_proj.weight, std=0.4)
+        torch.nn.init.normal_(blk.retention.beta_proj.weight, std=0.4)
+
+    layer = model.blocks[0].retention
+    h_in = torch.randn(2, 37, 32)  # 37 = 4*8 + 5 (partial final chunk)
+    with torch.no_grad():
+        out_rec = layer.forward_recurrent(h_in)
+        out_c8 = layer.forward_chunkwise(h_in, chunk_size=8)
+        out_c16 = layer.forward_chunkwise(h_in, chunk_size=16)
+        out_full = layer.forward_chunkwise(h_in, chunk_size=64)
+        out_fwd = layer(h_in)
+    assert (out_rec - out_c8).abs().max().item() < 1e-4
+    assert (out_rec - out_c16).abs().max().item() < 1e-4
+    assert (out_rec - out_full).abs().max().item() < 1e-4
+    assert (out_rec - out_fwd).abs().max().item() < 1e-4
+
+    # Causality: truncating sequence must not alter prefix outputs
+    with torch.no_grad():
+        out_trunc = layer.forward_chunkwise(h_in[:, :13], chunk_size=8)
+    assert torch.allclose(out_c8[:, :13], out_trunc, atol=1e-4)
+
+    # Full model: chunkwise forward vs byte-by-byte O(1) step_recurrent
+    x = torch.randint(0, 256, (2, 21), dtype=torch.uint8)
+    with torch.no_grad():
+        logits_cw = model(x)
+        states = model.init_recurrent_states(2, x.device)
+        outs = []
+        for pos in range(x.shape[1]):
+            lt, states = model.step_recurrent(x[:, pos:pos + 1], states, pos)
+            outs.append(lt)
+        logits_inc = torch.cat(outs, dim=1)
+    assert (logits_cw - logits_inc).abs().max().item() < 1e-4
+
+
+def test_gated_deltanet_backward_muon_bf16_y_param_count():
+    """Gated DeltaNet trains cleanly with Muon, handles bf16, and stays in ~85M family."""
+    from src.optim import build_muon_optimizer
+
+    torch.manual_seed(0)
+    cfg = tiny_cfg(hidden_dim=32, num_layers=2, num_heads=4, ffn_dim=64,
+                   retention_mode="delta", use_chunkwise=True, chunk_size=8)
+    model = build_model(cfg).float()
+    opt = build_muon_optimizer(model, lr=1e-3)
+    x = torch.randint(0, 256, (2, 20), dtype=torch.uint8)
+    y = torch.randint(0, 256, (2, 20), dtype=torch.long)
+    logits = model(x)
+    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+    loss.backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None, f"missing gradient for {name}"
+        assert torch.isfinite(p.grad).all(), f"non-finite gradient for {name}"
+    opt.step()
+
+    # bf16 forward + recurrent parity without dtype errors
+    cfg_bf16 = tiny_cfg(hidden_dim=32, num_layers=1, num_heads=4, ffn_dim=64,
+                        retention_mode="delta", dtype=torch.bfloat16)
+    m_bf16 = build_model(cfg_bf16, dtype=torch.bfloat16)
+    x_bf16 = torch.randn(2, 19, 32, dtype=torch.bfloat16)
+    l_bf16 = m_bf16.blocks[0].retention
+    out_cw = l_bf16.forward_chunkwise(x_bf16, chunk_size=8)
+    out_rec = l_bf16.forward_recurrent(x_bf16)
+    assert out_cw.dtype == torch.bfloat16 and out_rec.dtype == torch.bfloat16
+    assert (out_cw - out_rec).abs().max().item() < 0.1
+
+    # 85M default config with delta mode remains in [80M, 90M]
+    n_delta = count_parameters(build_model(ModelConfig(retention_mode="delta")))
+    assert 80_000_000 <= n_delta <= 90_000_000

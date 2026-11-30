@@ -75,7 +75,7 @@ def main() -> None:
     ap.add_argument("--input-layer", default="bits",
                     choices=["bits", "embedding"])
     ap.add_argument("--retention-mode", default="fixed",
-                    choices=["fixed", "gated"])
+                    choices=["fixed", "gated", "delta"])
     ap.add_argument("--optimizer", default="adamw",
                     choices=["adamw", "muon"])
     ap.add_argument("--cpu", action="store_true")

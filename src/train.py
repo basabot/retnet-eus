@@ -65,7 +65,7 @@ class TrainingConfig:
     use_chunkwise: bool = True
     chunk_size: int = 64
     qk_norm: bool = True
-    retention_mode: str = "fixed"   # "fixed" (RetNet) | "gated" (GLA)
+    retention_mode: str = "fixed"   # "fixed" (RetNet) | "gated" (GLA) | "delta" (Gated DeltaNet)
     use_fla: bool = False
     dtype: torch.dtype = torch.bfloat16  # forward autocast dtype;
     #                                   master weights are always fp32
@@ -607,8 +607,8 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
     p.add_argument("--chunk-size", type=int, default=64)
     p.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
     p.add_argument("--retention-mode", default="fixed",
-                   choices=["fixed", "gated"],
-                   help="fixed=RetNet gamma_h | gated=GLA data-dependent decay")
+                   choices=["fixed", "gated", "delta"],
+                   help="fixed=RetNet gamma_h | gated=GLA | delta=Gated DeltaNet")
     p.add_argument("--use-fla", action="store_true",
                    help="use flash-linear-attention Triton backend if installed")
     p.add_argument("--dtype", type=_parse_dtype, default=torch.bfloat16)

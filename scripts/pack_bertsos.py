@@ -43,7 +43,8 @@ def is_valid_bertso_record(data: dict) -> bool:
 
 def _format_header(data: dict, neurria_display: str,
                    oinak: list[str] | None,
-                   txanda: str | None = None) -> str:
+                   txanda: str | None = None,
+                   num_lines: int | None = None) -> str:
     tier = str(data.get("quality_tier", "2"))
     author = str(data.get("egilea", "Ezezaguna")).strip() or "Ezezaguna"
     gaia = str(data.get("gaia", "")).strip()
@@ -55,6 +56,8 @@ def _format_header(data: dict, neurria_display: str,
         header += f"[TXANDA: {txanda}]\n"
     if neurria_display and neurria_display != "Ezezaguna":
         header += f"[NEURRIA: {neurria_display}]\n"
+    if num_lines is not None and num_lines > 0:
+        header += f"[LERROAK: {num_lines}]\n"
     if doinua:
         header += f"[DOINUA: {doinua}]\n"
     if lana:
@@ -142,7 +145,8 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
                         neurria_display = "Ezezaguna"
 
                 header = _format_header(
-                    data, neurria_display, oinak if include_oinak else None, txanda=txanda)
+                    data, neurria_display, oinak if include_oinak else None,
+                    txanda=txanda, num_lines=len(body_lines))
                 encoded_bytes = (header + body).encode("utf-8") + EOS
                 bytes_list.append(encoded_bytes)
                 manifest_entries.append({

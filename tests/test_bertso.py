@@ -173,6 +173,7 @@ def test_pack_bertsos_filtra_corruptos_y_duplicados(tmp_path):
     assert stats["skipped_dup"] == 1
     content = out_bin.read_bytes().decode("utf-8")
     assert "[NEURRIA: Zortziko handia" in content
+    assert "[LERROAK: 8]" in content
     assert "[OINAK: saiatu, nekatu, ukatu, topatu]" in content
     assert "[BERTSOA]\nNi burrundaka" in content
 
@@ -371,3 +372,168 @@ def test_bdb_speaker_prefixes_colon_initials_and_bis():
     assert stanzas[2][0] == "[TXANDA: I. Zelaia]" and len(stanzas[2]) == 9
     # Verse line 2 ends with 'saiatu', not '(bis)'
     assert stanzas[0][2] == "hor egiten naiz saiatu"
+
+
+def test_lerroak_header_and_diversity_metrics():
+    """build_bertso_prompt emits [LERROAK: N] and diversity detects mode collapse."""
+    from src.bertso_decode import build_bertso_prompt
+    from src.bertso_eval import aggregate_bertso_results, compute_diversity_metrics
+
+    p_zh = build_bertso_prompt(meter="zortziko_handia", gaia="Negua")
+    assert "[LERROAK: 8]" in p_zh
+    p_ht = build_bertso_prompt(meter="hamarreko_txikia", gaia="Negua")
+    assert "[LERROAK: 10]" in p_ht
+    p_custom = build_bertso_prompt(meter="zortziko_handia", num_lines=12)
+    assert "[LERROAK: 12]" in p_custom
+
+    diverse = compute_diversity_metrics(
+        ["mendi altuan elurra dago gaur", "itsaso zabal urdinean ontzi bat"],
+        [["gaur", "haur"], ["bat", "zat"]],
+    )
+    collapsed = compute_diversity_metrics(
+        ["mendi altuan elurra dago gaur", "mendi altuan elurra dago gaur"],
+        [["gaur", "gaur"], ["gaur", "gaur"]],
+    )
+    assert diverse["distinct_2"] > collapsed["distinct_2"]
+    assert diverse["unique_rhyme_ratio"] == 1.0
+    assert collapsed["unique_rhyme_ratio"] == 0.25
+    assert collapsed["mean_pairwise_jaccard"] == 1.0
+    assert diverse["mean_pairwise_jaccard"] == 0.0
+
+    agg = aggregate_bertso_results([
+        {"meter": "zortziko_handia", "text": "a b c d", "reward": 8.0,
+         "exact_syllables": 8, "total_lines": 8, "is_valid_bertso": True,
+         "valid_rhyme": True, "rich_rhyme": True, "has_potto": False,
+         "rhyme_words": ["saiatu", "nekatu"], "elapsed_s": 0.5, "state_clones": 32},
+        {"meter": "zortziko_txikia", "text": "e f g h", "reward": 2.0,
+         "exact_syllables": 4, "total_lines": 8, "is_valid_bertso": False,
+         "valid_rhyme": False, "rich_rhyme": False, "has_potto": True,
+         "rhyme_words": ["saiatu", "saiatu"], "elapsed_s": 0.3, "state_clones": 16},
+    ])
+    assert agg["valid_bertso_rate"] == 0.5
+    assert agg["line_syllable_acc"] == 0.75
+    assert agg["potto_rate"] == 0.5
+    assert agg["mean_state_clones"] == 24.0
+    assert set(agg["per_meter"]) == {"zortziko_handia", "zortziko_txikia"}
+
+
+def test_eval_bertso_suite_three_modes_offline():
+    """eval_bertso_suite runs pure, oinak, and hybrid modes on a tiny model."""
+    import torch
+    from scripts.eval_bertso_suite import (
+        build_dev_prompt_benchmark,
+        evaluate_retnet_mode,
+    )
+    from src.model import ModelConfig, build_model
+
+    prompts = build_dev_prompt_benchmark(
+        bertsos_bin="nonexistent.bin",
+        bertsos_manifest="nonexistent.jsonl",
+        meters=("kopla_handia", "kopla_txikia"),
+        per_meter=1,
+        seed=0,
+    )
+    assert len(prompts) == 2
+    assert prompts[0]["num_lines"] == 4
+
+    torch.manual_seed(0)
+    model = build_model(ModelConfig(
+        hidden_dim=32, num_layers=1, num_heads=4, ffn_dim=64,
+        retention_mode="delta",
+    )).float()
+    for mode in ("pure", "oinak", "hybrid"):
+        res = evaluate_retnet_mode(
+            model, prompts, mode=mode, candidates=2, max_new_bytes=40, seed=0)
+        s = res["summary"]
+        assert s["mode"] == mode
+        assert s["n"] == 2
+        assert "diversity" in s and "distinct_2" in s["diversity"]
+        if mode == "hybrid":
+            assert s["mean_state_clones"] == 8.0  # 4 lines * 2 candidates
+        else:
+            assert s["mean_state_clones"] == 0.0
+
+
+def test_eval_hf_bpb_and_bertso_offline(tmp_path):
+    """eval_hf_bpb computes exact UTF-8 BPB (including sliding window) and scores bertsos offline."""
+    import math
+    import torch
+    import torch.nn as nn
+    from scripts.eval_hf_bpb import (
+        _clean_hf_stanza,
+        _trim_utf8_window,
+        evaluate_causal_lm_bertsos,
+        evaluate_causal_lm_bpb,
+    )
+
+    # UTF-8 edge trimming (leading continuation byte + truncated 2-byte char at end)
+    raw_eu = "Euskara da gure etxea eta ñ".encode("utf-8")
+    trimmed = _trim_utf8_window(b"\x80" + raw_eu[:-1])
+    assert trimmed == "Euskara da gure etxea eta "
+
+    cleaned = _clean_hf_stanza("```\n1. Lehen lerroa\n2. Bigarren lerroa\n3. Hiru\n4. Lau\n```", 4)
+    assert cleaned.splitlines() == ["Lehen lerroa", "Bigarren lerroa", "Hiru", "Lau"]
+
+    # Dummy byte-level tokenizer + uniform-logits CausalLM -> exact BPB must equal 8.0 bits/byte!
+    class _DummyByteTok:
+        eos_token_id = 0
+        pad_token_id = 0
+
+        def __call__(self, text, add_special_tokens=False, return_tensors="pt"):
+            ids = list(text.encode("utf-8"))
+            t = torch.tensor([ids], dtype=torch.long)
+            return {"input_ids": t, "attention_mask": torch.ones_like(t)}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return bytes(int(i) % 256 for i in ids).decode("utf-8", errors="ignore")
+
+    class _DummyUniformLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dummy = nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_ids):
+            B, L = input_ids.shape
+            logits = torch.zeros(B, L, 256, device=input_ids.device)
+
+            class _Out:
+                pass
+            o = _Out()
+            o.logits = logits
+            return o
+
+        def generate(self, input_ids, **kwargs):
+            stanza = (
+                "Ni burrundaka mendirik mendi\n"
+                "hor egiten naiz saiatu,\n"
+                "hega txikikin nere hegara\n"
+                "egun guztian nekatu.\n"
+            ).encode("utf-8")
+            tail = torch.tensor([list(stanza)], dtype=torch.long, device=input_ids.device)
+            return torch.cat([input_ids, tail], dim=1)
+
+    dev_bin = tmp_path / "dev.bin"
+    dev_man = tmp_path / "dev_man.jsonl"
+    payload = ("Euskara eta bertsolaritza bizi-bizi daude gaur egun. " * 20).encode("utf-8")
+    dev_bin.write_bytes(payload)
+    dev_man.write_text(
+        json.dumps({"offset": 0, "bytes": len(payload), "estrato": "wiki"}) + "\n",
+        encoding="utf-8",
+    )
+
+    lm = _DummyUniformLM()
+    tok = _DummyByteTok()
+    # max_ctx=32 forces multiple overlapping sliding windows over byte_window=128
+    bpb_res = evaluate_causal_lm_bpb(
+        lm, tok, dev_bin, dev_man, weights={"wiki": 1.0},
+        byte_window=128, windows_per_estratum=2, max_ctx=32)
+    assert math.isclose(bpb_res["bpb_agregado"], 8.0, abs_tol=1e-4)
+    assert "contamination_note" in bpb_res
+
+    b_res = evaluate_causal_lm_bertsos(
+        lm, tok,
+        prompts=[{"prompt_id": 0, "meter": "kopla_handia", "num_lines": 4, "gaia": "Erlea"}],
+        few_shot=True, max_new_tokens=120, temperature=0.0,
+    )
+    assert b_res["summary"]["valid_bertso_rate"] == 1.0
+    assert b_res["summary"]["mode"] == "hf_few_shot"

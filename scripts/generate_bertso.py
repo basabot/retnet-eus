@@ -56,7 +56,7 @@ def main() -> None:
     ap.add_argument("--num-heads", type=int, default=12)
     ap.add_argument("--ffn-dim", type=int, default=1792)
     ap.add_argument("--input-layer", default="bits", choices=["bits", "embedding"])
-    ap.add_argument("--retention-mode", default="fixed", choices=["fixed", "gated"])
+    ap.add_argument("--retention-mode", default="fixed", choices=["fixed", "gated", "delta"])
     ap.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--json", action="store_true", dest="as_json")
