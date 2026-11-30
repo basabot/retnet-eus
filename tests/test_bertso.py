@@ -213,15 +213,53 @@ def test_normalize_meter_name_no_confunde_hamalauko_con_lauko():
 
 
 def test_pack_fusiona_fragmentos_cortos_a_traves_de_txanda(tmp_path):
-    """A bertso split 6+2 by a mid-verse [TXANDA] marker is reassembled as one 8-line unit."""
+    """A bertso split 6+2 by a mid-verse [TXANDA] speaker marker is reassembled as one 8-line unit."""
     testua = ("[TXANDA: A. Egaña]\n" + "\n".join(_ZH[:6])
-              + "\n\n[TXANDA: Kaixomaitiarako]\n" + "\n".join(_ZH[6:]) )
+              + "\n\n[TXANDA: I. Zelaia]\n" + "\n".join(_ZH[6:]))
     stats, recs, content = _pack_one(tmp_path, testua)
     assert stats["packed"] == 1 and stats["merged_units"] == 1
     assert recs[0]["meter_key"] == "zortziko_handia" and recs[0]["num_lines"] == 8
     assert recs[0]["txanda"] == "A. Egaña"
     assert content.decode("utf-8").count("\n") >= 8
     assert "[LERROAK: 8]" in content.decode("utf-8")
+
+
+def test_pack_recupera_verso_en_falso_txanda(tmp_path):
+    """A single-word 5+-syllable Basque verse line mis-tagged as [TXANDA: ...] is restored, not dropped."""
+    zt_head = [
+        "Goizeko eguzkiak",
+        "argitzen du mendi,",
+        "haize leunak dakar",
+        "usain goxo beti,",
+        "bide zahar honetan",
+        "nabil ni kantari,",
+    ]
+    testua = ("[TXANDA: A. Egaña]\n" + "\n".join(zt_head)
+              + "\n\n[TXANDA: Txapelketetarako]\nprest nago gaur berri.")
+    stats, recs, content = _pack_one(
+        tmp_path, testua, neurria="Zortziko txikia (hg) / Lau puntuko txikia (ip)")
+    decoded = content.decode("utf-8")
+    assert stats["packed"] == 1 and stats["merged_units"] == 1
+    assert recs[0]["meter_key"] == "zortziko_txikia" and recs[0]["num_lines"] == 8
+    assert recs[0]["txanda"] == "A. Egaña"
+    assert "Txapelketetarako\nprest nago gaur berri." in decoded
+
+    # Scraper regression: parse_bdb_html must not tag a 7-syllable single-word verse as [TXANDA:]
+    html = """
+    <html><body><div id="transkripzioa">
+     <h4>2020-01-01 [Bertsoa] / A. Egaña, I. Zelaia</h4>
+     <p><span class="emaitza_sekzioa">Neurria:</span> Zortziko txikia<br/></p>
+     <hr/>
+     A. Egaña<br/>
+     Goizeko eguzkiak<br/>argitzen du mendi,<br/>haize leunak dakar<br/>
+     usain goxo beti,<br/>bide zahar honetan<br/>nabil ni kantari,<br/>
+     Txapelketetarako<br/>prest nago gaur berri.
+    </div></body></html>
+    """
+    rec = parse_bdb_html(html, "https://bdb/synthetic_txanda")
+    assert rec is not None
+    assert "[TXANDA: Txapelketetarako]" not in rec["testua"]
+    assert "Txapelketetarako\nprest nago gaur berri." in rec["testua"]
 
 
 def test_pack_elimina_nota_parentetica(tmp_path):
@@ -619,3 +657,100 @@ def test_eval_hf_bpb_and_bertso_offline(tmp_path):
     )
     assert b_res["summary"]["valid_bertso_rate"] == 1.0
     assert b_res["summary"]["mode"] == "hf_few_shot"
+
+
+def test_batched_candidate_lines_state_sync_on_force_newline_and_abandon():
+    """Batched _sample_candidate_lines keeps recurrent state synced with buf on force_newline, abandon, and greedy K."""
+    import torch
+    from src.bertso_decode import _feed_bytes, _sample_candidate_lines, generate_guided_bertso
+    from src.model import ModelConfig, build_model
+
+    torch.manual_seed(0)
+    m = build_model(ModelConfig(
+        hidden_dim=32, num_layers=1, num_heads=4, ffn_dim=64,
+        max_seq_len=128, retention_mode="gated",
+    )).float().eval()
+    dev = torch.device("cpu")
+    states = m.init_recurrent_states(1, dev)
+    logits, states, cur_pos = _feed_bytes(m, b"[BERTSOA]\n", states, 0, dev)
+
+    # 1. force_newline at byte budget: state and logits must match exact _feed_bytes(buf)
+    cands = _sample_candidate_lines(
+        m, states, logits, cur_pos, k=3, target_syl=10, is_rhyme=False,
+        used_rhyme_words=[], target_syl_tail=None, max_line_bytes=4,
+        temperature=0.0, top_p=0.9, newline_boost=0.0, seed=7, line_idx=0, device=dev)
+    for c in cands:
+        assert c["buf"][-1] == 10
+        ref_logits, ref_states, ref_pos = _feed_bytes(
+            m, bytes(c["buf"]), [s.clone() for s in states], cur_pos, dev)
+        assert c["pos"] == ref_pos
+        assert (c["states"][0] - ref_states[0]).abs().max().item() < 1e-5
+        assert (c["logits"] - ref_logits).abs().max().item() < 1e-5
+
+    # 2. Greedy K=1 == K=4 line by line
+    prompt = "[NEURRIA: Kopla handia]\n[LERROAK: 4]\n[BERTSOA]\n"
+    r1 = generate_guided_bertso(m, prompt, meter="kopla_handia", num_candidates=1,
+                                max_line_bytes=12, temperature=0.0, seed=0)
+    r4 = generate_guided_bertso(m, prompt, meter="kopla_handia", num_candidates=4,
+                                max_line_bytes=12, temperature=0.0, seed=0)
+    assert r1["lines"] == r4["lines"]
+
+
+def test_strict_valid_bertso_and_all_rhyme_metric():
+    """Strict validity requires 100% matching rhyme lines and 100% exact syllables."""
+    from src.bertso_decode import compute_bertso_reward
+
+    # 3 of 4 rhyme lines match (-ra) and 1 does not (-rik) -> valid (relaxed), NOT strict
+    partial_rhyme = "\n".join([
+        "Ni burrundaka mendirik mendi", "hor egiten naiz lanera,",
+        "hega txikikin nere hegara", "horrenbeste arrazoirik,",
+        "baina hala ta ere nere burua", "orain beterik bezela,",
+        "lanian saiatzen naiz baino", "etorri gure herrira.",
+    ])
+    r_part = compute_bertso_reward(partial_rhyme, meter="zortziko_handia")
+    assert r_part["valid_rhyme"] is True
+    assert r_part["all_rhyme"] is False
+    assert r_part["is_valid_bertso"] is True
+    assert r_part["is_strict_valid_bertso"] is False
+
+    # _ZH has 7/8 exact syllables (line 7 is 9 syl) -> valid (relaxed), NOT strict
+    r_zh = compute_bertso_reward("\n".join(_ZH), meter="zortziko_handia")
+    assert r_zh["all_rhyme"] is True
+    assert r_zh["is_valid_bertso"] is True
+    assert r_zh["is_strict_valid_bertso"] is False
+
+    # All 4 rhyme lines match (-atu) and all 8 lines exact -> both valid and strict valid
+    strict_zh = list(_ZH)
+    strict_zh[6] = "lanian saiatzen naiz ni baino"  # 10 syllables exact
+    r_full = compute_bertso_reward("\n".join(strict_zh), meter="zortziko_handia")
+    assert r_full["exact_syllables"] == 8
+    assert r_full["all_rhyme"] is True
+    assert r_full["is_valid_bertso"] is True
+    assert r_full["is_strict_valid_bertso"] is True
+
+
+def test_sft_oinak_dropout_and_rft_strict_valid_filter():
+    """SFT oinak_dropout strips [OINAK:] cleanly and RFT rejects invalid high-reward rollouts."""
+    import random
+    from scripts.finetune_bertsos import _rft_accepts, _strip_oinak_line, make_sft_batch
+
+    unit = (
+        b"[KALITATEA: 2]\n[NEURRIA: Kopla handia]\n[LERROAK: 4]\n"
+        b"[OINAK: saiatu, nekatu]\n[BERTSOA]\nlerro bat\nlerro bi\n"
+    )
+    stripped = _strip_oinak_line(unit)
+    assert b"[OINAK:" not in stripped
+    assert b"[LERROAK: 4]\n[BERTSOA]\n" in stripped
+
+    x, y = make_sft_batch([unit], [0], seq_len=128, mask_header=True,
+                          oinak_dropout=1.0, rng=random.Random(0))
+    # First unmasked target must be the 'l' of "lerro bat" right after "[BERTSOA]\n"
+    unmasked = [int(v) for v in y[0].tolist() if v != -100]
+    assert bytes(unmasked).startswith(b"lerro bat")
+
+    # High-reward unrhymed bertso (reward=9.5, is_valid_bertso=False) MUST be rejected by default
+    unrhymed = {"is_valid_bertso": False, "reward": 9.5}
+    valid = {"is_valid_bertso": True, "reward": 9.5}
+    assert _rft_accepts(unrhymed, min_reward=6.0) is False
+    assert _rft_accepts(valid, min_reward=6.0) is True
+    assert _rft_accepts(unrhymed, min_reward=6.0, allow_invalid=True) is True

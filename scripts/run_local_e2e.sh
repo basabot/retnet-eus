@@ -3,12 +3,12 @@
 # RETNET-EUS — Local End-to-End Validation (consumer GPU, e.g. GTX 1650 4 GB)
 #
 # Runs all 4 stages end-to-end (pack [OINAK] -> pretrain GLA+Muon+WSD ->
-# SFT -> GRPO RLVR -> O(1) guided bertso generation) to validate the full
+# SFT -> O(1) guided bertso generation) to validate the full
 # pipeline locally before scaling to HPC.
 #
 # Modes:
 #   bash scripts/run_local_e2e.sh --quick       # ~1-2 min (integration smoke)
-#   bash scripts/run_local_e2e.sh --afternoon   # ~2h 50m  (~5.0M prototype, ~287 MB)
+#   bash scripts/run_local_e2e.sh --afternoon   # ~3h 15m  (~5.0M prototype, ~287 MB)
 #                                                  (SFT only; RFT/GRPO are opt-in ablations)
 # ==============================================================================
 set -euo pipefail

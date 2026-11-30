@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-226%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-235%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -49,9 +49,9 @@
 
 4. **Bertsolaritza (3. Fasea — Egiaztatzaile Kalibratua, Puro-vs-Hibrido Suitea eta 5,3M Balidazioa):**
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
-   - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.508 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT**, **RFT / STaR** eta aukerako **GRPO**.
+   - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.512 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, gaizki etiketatutako hitz bakarreko bertso-lerroak berreskuratu, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT** (`--oinak-dropout` aukerakoarekin), **RFT / STaR** eta aukerako **GRPO**.
    - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
-   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan, 100 prompt held-out, K=8, T=0,85: LM puroa **%0,0** baliozko, `[OINAK]` soilik %0,0, **Hibrido O(1) %13,0** baliozko — silaba-akuratasuna %92,4, errima baliozkoa %18,0, potto %0,0; metroka: zortziko_handia %24, zortziko_txikia %16, hamarreko_txikia %8, hamarreko_handia %4; `distinct-3` 0,979. SFT `dev_bpb` 3,03 → **1,44**. RFT/GRPO aukerakoak dira soilik: 5M-an dev_bpb igo eta baliozkotasuna jaitsi zuten; 85M HPC entrenamendua egiteke).*
+   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa lasaia eta zorrotza + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan, 100 prompt held-out, K=8, T=0,85: LM puroa **%0,0** baliozko, `[OINAK]` soilik %0,0, **Hibrido O(1) %13,0** baliozko [%2,0 zorrotza] — silaba-akuratasuna %92,4, errima baliozkoa %18,0, potto %0,0; metroka: zortziko_handia %24, zortziko_txikia %16, hamarreko_txikia %8, hamarreko_handia %4; `distinct-3` 0,979. SFT `dev_bpb` 3,03 → **1,44**. RFT/GRPO aukerakoak dira soilik — `run_rft`-k orain `is_valid_bertso` zorrotza eskatzen du; 85M HPC entrenamendua egiteke).*
 
 ---
 
@@ -65,7 +65,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (226 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (235 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -76,16 +76,16 @@ python3 -m venv .venv
 `data/corpus/split/` eta `data/bertsos_raw.jsonl` lokalean izanda:
 
 ```bash
-# 1-2 minutuko integrazio-proba azkarra (pretrain -> SFT -> GRPO -> O(1) dekodifikazio gidatua)
+# 1-2 minutuko integrazio-proba azkarra (pretrain -> SFT -> O(1) dekodifikazio gidatua)
 bash scripts/run_local_e2e.sh --quick
 
-# ~5,3M prototipo erreala arratsalde batean (~2h 50m GTX 1650 4 GB batean, SFT soilik)
+# ~5,3M prototipo erreala arratsalde batean (~3h 15m GTX 1650 4 GB batean, SFT soilik)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 
 ### 4. HPC Entrenamendu Sekuentzia (~85M)
 
-Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py` + `eval_bertso_suite.py` + `eval_hf_bpb.py`).
+Ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`overfit_smoke.py` → `mfu_probe.py` → `ab_input_layer.py` → `train.py` + `train_bpe_baseline.py` → `finetune_bertsos.py` → `eval_bertso_suite.py` + `eval_hf_bpb.py`).
 
 ---
 

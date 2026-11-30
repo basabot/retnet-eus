@@ -19,12 +19,15 @@ import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src.bertso_eval import evaluate_stanza, split_stanzas  # noqa: E402
+from src.bertso_eval import evaluate_stanza, split_stanzas, syllable_range  # noqa: E402
 
 SITEMAP_URL = "https://bdb.bertsozale.eus/web/sitemap/view/bertso"
 OUT_FILE = "data/bertsos_raw.jsonl"
 DONE_FILE = "data/bertsos_bdb_done.txt"
 _META_MARKERS = ("Neurria:", "Kokapena:", "XDZ - Xenpelar")
+_NON_SPEAKER_META = frozenset({
+    "puntua", "doinua", "neurria", "iturria", "gaia", "oharra", "bertsoa",
+})
 _BIS_RE = re.compile(r"\s*\(bis\)\s*$", re.IGNORECASE)
 _CAP_WORD = r"[A-ZÁÉÍÓÚÑ][a-zA-ZáéíóúñÁÉÍÓÚÑ'\-]{1,22}"
 # Standalone speaker with colon: "Gaztelurrutia:", "I. Zelaia:", "Sustrai Colina:"
@@ -118,9 +121,19 @@ def _annotate_speaker_turns(lines: list[str], author_field: str) -> list[str]:
                 continue
 
         m_single = _SPEAKER_SINGLE_RE.match(ln)
-        if m_single and (multi_author or m_single.group(1).lower() in author_toks):
-            if len(_next_non_empty(lines, i + 1).split()) >= 2:
-                _emit_txanda(m_single.group(1))
+        if m_single:
+            word = m_single.group(1)
+            w_low = word.lower()
+            is_author = w_low in author_toks
+            # Avoid tagging single-word agglutinative verse lines (>=5 syllables,
+            # e.g. "Kaixomaitiarako") or BDB section labels as speaker turns.
+            is_plausible_nick = (
+                multi_author
+                and w_low not in _NON_SPEAKER_META
+                and syllable_range(word)[1] <= 4
+            )
+            if (is_author or is_plausible_nick) and len(_next_non_empty(lines, i + 1).split()) >= 2:
+                _emit_txanda(word)
                 continue
 
         skip_blank = False

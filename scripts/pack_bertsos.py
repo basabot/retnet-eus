@@ -34,6 +34,7 @@ from src.bertso_eval import (  # noqa: E402
     normalize_meter_name,
     split_stanzas,
     syllable_distance,
+    syllable_range,
 )
 
 RAW_FILE = "data/bertsos_raw.jsonl"
@@ -41,6 +42,9 @@ OUT_BIN = "data/bertsos.bin"
 OUT_MANIFEST = "data/bertsos_manifest.jsonl"
 EOS = b"\n\n<|endoftext|>\n\n"
 _BAD_MARKERS = ("Neurria:", "Kokapena:", "XDZ - Xenpelar")
+_NON_SPEAKER_META = frozenset({
+    "puntua", "doinua", "neurria", "iturria", "gaia", "oharra", "bertsoa",
+})
 # Parenthetical-only stage notes such as "(O. Iguarani buruz)" or "(txistulariak)"
 _PAREN_LINE_RE = re.compile(r"^\s*\([^()]{1,80}\)\s*$")
 
@@ -82,25 +86,57 @@ def _format_header(data: dict, neurria_display: str,
     return header
 
 
-def _fragments(text: str) -> list[tuple[str | None, list[str]]]:
+def _author_tokens(author_field: str) -> set[str]:
+    return {t.lower() for t in re.findall(r"[A-Za-zÁÉÍÓÚÑáéíóúñ'\-]{3,}", author_field or "")}
+
+
+def _is_spurious_verse_txanda(name: str, author_toks: set[str],
+                              tx_counts: dict[str, int]) -> bool:
+    """Detect single-word agglutinative verse lines mis-tagged as ``[TXANDA: X]``."""
+    if " " in name or "." in name:
+        return False
+    low = name.lower()
+    if low in author_toks or low in _NON_SPEAKER_META:
+        return False
+    if tx_counts.get(name, 0) > 1:
+        return False
+    return syllable_range(name)[1] >= 5
+
+
+def _fragments(text: str, author_field: str = ""
+               ) -> list[tuple[str | None, list[str]]]:
     """Split a record into ``(txanda, lines)`` fragments, keeping short ones.
 
     ``[TXANDA: X]`` is consumed as line 0 of its fragment (and sticks to the
-    next fragment when it stands alone). Parenthetical-only stage notes are
-    dropped from any fragment that keeps other lines.
+    next fragment when it stands alone), EXCEPT when ``X`` is a spurious
+    single-word 5+-syllable verse line mis-tagged during scraping (e.g.
+    ``Kaixomaitiarako``), which is restored as a verse line. Parenthetical-only
+    stage notes are dropped from any fragment that keeps other lines.
     """
+    stanzas = split_stanzas(text)
+    author_toks = _author_tokens(author_field)
+    tx_counts: dict[str, int] = {}
+    for st in stanzas:
+        if st and st[0].startswith("[TXANDA: ") and st[0].endswith("]"):
+            nm = st[0][len("[TXANDA: "):-1].strip()
+            tx_counts[nm] = tx_counts.get(nm, 0) + 1
+
     out: list[tuple[str | None, list[str]]] = []
     pending_txanda: str | None = None
-    for st in split_stanzas(text):
+    for st in stanzas:
         txanda = pending_txanda
         pending_txanda = None
         body = list(st)
         if body and body[0].startswith("[TXANDA: ") and body[0].endswith("]"):
-            txanda = body[0][len("[TXANDA: "):-1].strip()
-            body = body[1:]
-            if not body:
-                pending_txanda = txanda
-                continue
+            cand_tx = body[0][len("[TXANDA: "):-1].strip()
+            if _is_spurious_verse_txanda(cand_tx, author_toks, tx_counts):
+                body = [cand_tx] + body[1:]
+            else:
+                txanda = cand_tx
+                body = body[1:]
+                if not body:
+                    pending_txanda = txanda
+                    continue
         kept = [ln for ln in body if not _PAREN_LINE_RE.match(ln)]
         if kept and len(kept) < len(body):
             body = kept
@@ -233,7 +269,8 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
             # (body, lines, oinak, txanda, meter_key, neurria_display)
             units: list[tuple[str, list[str], list[str], str | None, str, str]] = []
             if per_stanza:
-                for lines, txanda, n_merged in _assemble_units(_fragments(text), n_target):
+                author_str = str(data.get("egilea", ""))
+                for lines, txanda, n_merged in _assemble_units(_fragments(text, author_str), n_target):
                     if len(lines) < 4:
                         continue
                     lines, meter_key, neurria_display, dropped = _finalize_unit(

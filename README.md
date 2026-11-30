@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-226%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-235%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -54,10 +54,10 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
 
 4. **Bertsolaritza (Phase 3 — Calibrated Verifier, Pure-vs-Hybrid Suite & 5.3M Validation):**
    - The base prose model stays strictly blind to poetry.
-   - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,508 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR**, and optional **GRPO**.
+   - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,512 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, mis-tagged single-word verse lines restored, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT** (with optional `--oinak-dropout`), **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
-   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent` (vectorised top-p sampling, early abandon, rhyme-gated `\n` boosting), and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; formal validity rate, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
-   - **Preliminary 5.3M prototype (SFT checkpoint, held-out 100 prompts, K=8, T=0.85):** pure LM **0.0 %** valid bertsos (syllable acc. 27.3 %), `[OINAK]`-only 0.0 % (46.3 %), **Hybrid O(1): 13.0 % valid** (syllable acc. **92.4 %**, valid rhyme 18.0 %, potto 0.0 %; per meter: zortziko_handia 24 %, zortziko_txikia 16 %, hamarreko_txikia 8 %, hamarreko_handia 4 %; `distinct-3` 0.979, unique-rhyme 0.78, mean Jaccard 0.065). SFT `dev_bpb` 3.03 → **1.44**. RFT/STaR and GRPO were evaluated and are **opt-in** (not in the default E2E): at 5M both raised dev_bpb and lowered held-out validity (RFT hybrid 3.1 %), so the reward signal is too noisy at this scale. 85M HPC training pending. Reports: `data/eval/suite_5m_*.json`.
+   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent` (vectorised top-p sampling, early abandon, rhyme-gated `\n` boosting), and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
+   - **Preliminary 5.3M prototype (SFT checkpoint, held-out 100 prompts, K=8, T=0.85):** pure LM **0.0 %** valid bertsos (syllable acc. 27.3 %), `[OINAK]`-only 0.0 % (46.3 %), **Hybrid O(1): 13.0 % valid** (2.0 % strict: all rhymes matching + 100 % exact syllables; syllable acc. **92.4 %**, valid rhyme 18.0 %, potto 0.0 %; per meter: zortziko_handia 24 %, zortziko_txikia 16 %, hamarreko_txikia 8 %, hamarreko_handia 4 %; `distinct-3` 0.979, unique-rhyme 0.78, mean Jaccard 0.065). SFT `dev_bpb` 3.03 → **1.44**. RFT/STaR and GRPO are **opt-in** (not in the default E2E; `run_rft` now requires `is_valid_bertso` strictly before acceptance). 85M HPC training pending. Reports: `data/eval/suite_5m_*.json`.
 
 ---
 
@@ -88,7 +88,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (226 offline tests, no corpus or network needed)
+### 2. Verification & Tests (235 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -99,10 +99,10 @@ python3 -m venv .venv
 Requires a local `data/corpus/split/` and `data/bertsos_raw.jsonl`:
 
 ```bash
-# Fast 1-2 min integration smoke (pretrain -> SFT -> GRPO -> O(1) guided decode)
+# Fast 1-2 min integration smoke (pretrain -> SFT -> O(1) guided decode)
 bash scripts/run_local_e2e.sh --quick
 
-# Real ~5.3M prototype run in one afternoon (~2h 50m on GTX 1650 4 GB, SFT only)
+# Real ~5.3M prototype run in one afternoon (~3h 15m on GTX 1650 4 GB, SFT only)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 
@@ -121,24 +121,35 @@ Run in strict order (each stage validates the next):
 # 3. Paired A/B ablation (BitLevelProjection vs nn.Embedding, 2 seeds x 2000 steps)
 .venv/bin/python scripts/ab_input_layer.py --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096
 
-# 4. Main RetNet / GLA / Gated DeltaNet training run (2-3 epochs over latxa_open)
-.venv/bin/python scripts/train.py --retention-mode delta --optimizer muon --scheduler wsd \
+# 4. Main GLA training run (2-3 epochs over latxa_open; use --retention-mode delta --use-fla as ablation if fla is installed)
+.venv/bin/python scripts/train.py --retention-mode gated --optimizer muon --scheduler wsd \
     --corpus-path data/corpus/latxa_open/corpus_train.bin \
     --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
     --dev-manifest-path data/corpus/latxa_open/manifest_dev.jsonl \
     --split-stats-path data/corpus/latxa_open/split_stats.json \
-    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing --use-fla
+    --batch-size 8 --grad-accum 2 --chunk-size 256 --gradient-checkpointing \
+    --checkpoint-dir data/checkpoints
 
 # 5. Fair BPE Transformer baseline in parallel (same stratified corpus_dev.bin in bits/byte)
 .venv/bin/python scripts/train_bpe_tokenizer.py --mb 200 --vocab 32000
 .venv/bin/python scripts/train_bpe_baseline.py --max-steps 50000 --batch-size 8 \
     --grad-accum 2 --gradient-checkpointing
 
-# 6. Phase 3 Pure-vs-Hybrid evaluation & external HF upper bound (Latxa-Qwen3.5-2B)
-.venv/bin/python scripts/eval_bertso_suite.py --checkpoint data/checkpoints_bertso/bertso_sft_best.pt \
-    --prompts-file data/eval/bertso_prompts_100.json --modes pure,oinak,hybrid --candidates 16
+# 6. Phase 3 Bertsolaritza SFT at 85M (matching --retention-mode; --oinak-dropout 0.2 keeps pure prompts in-distribution)
+.venv/bin/python scripts/pack_bertsos.py
+.venv/bin/python scripts/finetune_bertsos.py --mode sft \
+    --base-checkpoint data/checkpoints/final.pt --retention-mode gated \
+    --optimizer muon --scheduler wsd --seq-len 512 --chunk-size 256 \
+    --batch-size 16 --max-steps 4000 --warmup-steps 150 --lr 2e-4 \
+    --oinak-dropout 0.2 --out-dir data/checkpoints_bertso
+
+# 7. Phase 3 Pure-vs-Hybrid evaluation (matching --retention-mode) & external HF upper bound (Latxa-Qwen3.5-2B)
+.venv/bin/python scripts/eval_bertso_suite.py \
+    --checkpoint data/checkpoints_bertso/bertso_sft_best.pt --retention-mode gated \
+    --prompts-file data/eval/bertso_prompts_100.json --modes pure,oinak,hybrid --candidates 16 \
+    --json-out data/eval/suite_85m_sft_100p_k16.json
 .venv/bin/python scripts/eval_hf_bpb.py --model HiTZ/Latxa-Qwen3.5-2B \
-    --prompts-file data/eval/bertso_prompts_100.json
+    --prompts-file data/eval/bertso_prompts_100.json --json-out data/eval/latxa_qwen35_2b.json
 ```
 
 ---
@@ -177,7 +188,7 @@ Run in strict order (each stage validates the next):
 │   ├── eval_hf_bpb.py           # External HF CausalLM upper-bound evaluator (BPB + Bertso suite)
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 226 offline pytest unit & regression tests
+└── tests/                       # 235 offline pytest unit & regression tests
 ```
 
 ---

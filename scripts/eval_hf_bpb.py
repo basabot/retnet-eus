@@ -330,9 +330,11 @@ def evaluate_causal_lm_bertsos(
                 "exact_syllables": rew["exact_syllables"],
                 "total_lines": rew["total_lines"],
                 "valid_rhyme": rew["valid_rhyme"],
+                "all_rhyme": rew["all_rhyme"],
                 "rich_rhyme": rew["rich_rhyme"],
                 "has_potto": rew["has_potto"],
                 "is_valid_bertso": rew["is_valid_bertso"],
+                "is_strict_valid_bertso": rew["is_strict_valid_bertso"],
                 "rhyme_words": ev.get("rhyme_words", []),
                 "elapsed_s": round(elapsed, 4),
             })
@@ -443,9 +445,11 @@ def main() -> None:
         s = bertso_res["summary"]
         d = s["diversity"]
         print(
-            f"[HF BERTSO ({s['mode']})] valid={100*s['valid_bertso_rate']:5.1f}% | "
+            f"[HF BERTSO ({s['mode']})] valid={100*s['valid_bertso_rate']:5.1f}% "
+            f"(strict={100*s['strict_valid_bertso_rate']:5.1f}%) | "
             f"syl_acc={100*s['line_syllable_acc']:5.1f}% | "
-            f"rhyme={100*s['valid_rhyme_rate']:5.1f}% | potto={100*s['potto_rate']:4.1f}% | "
+            f"rhyme={100*s['valid_rhyme_rate']:5.1f}% (all={100*s['all_rhyme_rate']:4.1f}%) | "
+            f"potto={100*s['potto_rate']:4.1f}% | "
             f"rew={s['mean_reward']:5.2f} | d2={d['distinct_2']:.3f}"
         )
 

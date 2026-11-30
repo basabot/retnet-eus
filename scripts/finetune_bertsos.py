@@ -112,15 +112,39 @@ def load_bertso_units(bin_path: str | Path, manifest_path: str | Path
     return train_units, dev_units, prompts
 
 
+def _strip_oinak_line(chunk: bytes) -> bytes:
+    """Remove the ``[OINAK: ...]\\n`` line from a packed bertso unit."""
+    p0 = chunk.find(b"[OINAK:")
+    if p0 == -1:
+        return chunk
+    p1 = chunk.find(b"\n", p0)
+    if p1 == -1:
+        return chunk
+    return chunk[:p0] + chunk[p1 + 1:]
+
+
+def _rft_accepts(res: dict, min_reward: float = 6.0,
+                 allow_invalid: bool = False) -> bool:
+    """Accept an RFT/STaR rollout only when formally valid (unless ``allow_invalid``)."""
+    if allow_invalid:
+        return bool(res.get("is_valid_bertso")) or float(res.get("reward", -1e9)) >= min_reward
+    return bool(res.get("is_valid_bertso")) and float(res.get("reward", -1e9)) >= min_reward
+
+
 def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
-                   mask_header: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+                   mask_header: bool = True,
+                   oinak_dropout: float = 0.0,
+                   rng: random.Random | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Builds batch ``(x uint8 [B,L], y long [B,L])`` with ``-100`` on pad/header."""
     B = len(indices)
     x = torch.full((B, seq_len), 10, dtype=torch.uint8)       # pad '\n'
     y = torch.full((B, seq_len), -100, dtype=torch.long)
 
     for b, idx in enumerate(indices):
-        chunk = units[idx][:seq_len + 1]
+        raw_chunk = units[idx]
+        if oinak_dropout > 0.0 and rng is not None and rng.random() < oinak_dropout:
+            raw_chunk = _strip_oinak_line(raw_chunk)
+        chunk = raw_chunk[:seq_len + 1]
         n = len(chunk) - 1
         if n <= 0:
             continue
@@ -196,7 +220,9 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
     for step in range(1, args.max_steps + 1):
         opt.zero_grad(set_to_none=True)
         idxs = [rng.randrange(len(train_units)) for _ in range(args.batch_size)]
-        x, y = make_sft_batch(train_units, idxs, args.seq_len, args.mask_header)
+        x, y = make_sft_batch(
+            train_units, idxs, args.seq_len, args.mask_header,
+            oinak_dropout=args.oinak_dropout, rng=rng)
         x, y = x.to(device), y.to(device)
         with _amp_ctx(device, args.dtype):
             logits = model(x)
@@ -422,7 +448,8 @@ def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
             temperature=args.temperature, top_p=0.9,
             plan_oinak=True, seed=args.seed * 10000 + i, device=device)
         rewards_all.append(res["reward"])
-        if res["is_valid_bertso"] or res["reward"] >= args.rft_min_reward:
+        if _rft_accepts(res, min_reward=args.rft_min_reward,
+                        allow_invalid=args.rft_allow_invalid):
             rw = extract_rhyme_words(res["lines"], even_only=True)
             oinak_line = f"[OINAK: {', '.join(rw)}]\n" if rw else ""
             full_txt = f"{prompt_str}{oinak_line}[BERTSOA]\n{res['text']}\n\n<|endoftext|>\n\n"
@@ -555,13 +582,17 @@ def main() -> None:
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
     ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
     ap.add_argument("--no-mask-header", dest="mask_header", action="store_false")
+    ap.add_argument("--oinak-dropout", type=float, default=0.0,
+                    help="probability of dropping [OINAK:] during SFT so pure prompts stay in-distribution")
     # RFT (STaR)
     ap.add_argument("--rft-samples", type=int, default=64,
                     help="guided stanzas generated for RFT filtering")
     ap.add_argument("--rft-candidates", type=int, default=8,
                     help="O(1) line candidates per verse during RFT generation")
     ap.add_argument("--rft-min-reward", type=float, default=6.0,
-                    help="minimum reward threshold to accept an RFT stanza")
+                    help="minimum reward floor required alongside is_valid_bertso for RFT acceptance")
+    ap.add_argument("--rft-allow-invalid", action="store_true",
+                    help="accept stanzas meeting --rft-min-reward even if is_valid_bertso is False")
     # GRPO
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--prompts-per-step", type=int, default=4,

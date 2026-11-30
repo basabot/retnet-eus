@@ -232,7 +232,8 @@ def check_rhyme_quality(rhyme_words: list[str]) -> dict:
     """
     if len(rhyme_words) < 2:
         return {"has_potto": False, "valid_rhyme": False,
-                "rich_rhyme": False, "has_poor_rhyme": len(rhyme_words) > 0}
+                "rich_rhyme": False, "all_rhyme": False, "all_rich_rhyme": False,
+                "has_poor_rhyme": len(rhyme_words) > 0}
 
     has_potto = len(rhyme_words) != len(set(rhyme_words))
     t_syl = [syllable_rhyme_tail(w) for w in rhyme_words]
@@ -263,10 +264,14 @@ def check_rhyme_quality(rhyme_words: list[str]) -> dict:
 
     valid_rhyme = (syl_pairs / max(1, tot) >= 0.5) or adj_valid
     rich_rhyme = (rich_pairs / max(1, tot) >= 0.5) or adj_rich
+    all_rhyme = tot > 0 and syl_pairs == tot
+    all_rich_rhyme = tot > 0 and rich_pairs == tot
     return {
         "has_potto": has_potto,
         "valid_rhyme": valid_rhyme,
         "rich_rhyme": rich_rhyme,
+        "all_rhyme": all_rhyme,
+        "all_rich_rhyme": all_rich_rhyme,
         "has_poor_rhyme": not valid_rhyme,
     }
 
@@ -337,7 +342,8 @@ def evaluate_stanza(lines: list[str], preserve_empty: bool = False) -> dict:
     rhymes = extract_rhyme_words(lines, even_only=True, preserve_empty=preserve_empty)
     q = check_rhyme_quality(rhymes) if len(rhymes) >= 2 else {
         "has_potto": False, "valid_rhyme": False,
-        "rich_rhyme": False, "has_poor_rhyme": True,
+        "rich_rhyme": False, "all_rhyme": False, "all_rich_rhyme": False,
+        "has_poor_rhyme": True,
     }
     return {
         "lines": len(lines),
@@ -347,6 +353,8 @@ def evaluate_stanza(lines: list[str], preserve_empty: bool = False) -> dict:
         "has_potto": q["has_potto"],
         "valid_rhyme": q["valid_rhyme"],
         "rich_rhyme": q["rich_rhyme"],
+        "all_rhyme": q["all_rhyme"],
+        "all_rich_rhyme": q["all_rich_rhyme"],
         "has_poor_rhyme": q["has_poor_rhyme"],
         "inferred_meter": infer_meter(lines),
     }
@@ -461,8 +469,10 @@ def aggregate_bertso_results(records: list[dict]) -> dict:
         out = {
             "n": k,
             "valid_bertso_rate": round(sum(1 for r in items if r.get("is_valid_bertso")) / k, 4),
+            "strict_valid_bertso_rate": round(sum(1 for r in items if r.get("is_strict_valid_bertso")) / k, 4),
             "line_syllable_acc": round(exact_lines / max(1, tot_lines), 4),
             "valid_rhyme_rate": round(sum(1 for r in items if r.get("valid_rhyme")) / k, 4),
+            "all_rhyme_rate": round(sum(1 for r in items if r.get("all_rhyme")) / k, 4),
             "rich_rhyme_rate": round(sum(1 for r in items if r.get("rich_rhyme")) / k, 4),
             "potto_rate": round(sum(1 for r in items if r.get("has_potto")) / k, 4),
             "mean_reward": round(sum(float(r.get("reward", 0.0)) for r in items) / k, 4),

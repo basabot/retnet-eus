@@ -187,9 +187,11 @@ def evaluate_retnet_mode(
                 "exact_syllables": res["exact_syllables"],
                 "total_lines": res["total_lines"],
                 "valid_rhyme": res["valid_rhyme"],
+                "all_rhyme": res["all_rhyme"],
                 "rich_rhyme": res["rich_rhyme"],
                 "has_potto": res["has_potto"],
                 "is_valid_bertso": res["is_valid_bertso"],
+                "is_strict_valid_bertso": res["is_strict_valid_bertso"],
                 "rhyme_words": ev.get("rhyme_words", []),
                 "state_clones": res.get("state_clones", 0),
                 "elapsed_s": round(elapsed, 4),
@@ -220,9 +222,11 @@ def evaluate_retnet_mode(
                 "exact_syllables": rew["exact_syllables"],
                 "total_lines": rew["total_lines"],
                 "valid_rhyme": rew["valid_rhyme"],
+                "all_rhyme": rew["all_rhyme"],
                 "rich_rhyme": rew["rich_rhyme"],
                 "has_potto": rew["has_potto"],
                 "is_valid_bertso": rew["is_valid_bertso"],
+                "is_strict_valid_bertso": rew["is_strict_valid_bertso"],
                 "rhyme_words": ev.get("rhyme_words", []),
                 "state_clones": 0,
                 "elapsed_s": round(elapsed, 4),
@@ -312,9 +316,11 @@ def main() -> None:
         s = res["summary"]
         d = s["diversity"]
         print(
-            f"[{mode:>6}] valid={100*s['valid_bertso_rate']:5.1f}% | "
+            f"[{mode:>6}] valid={100*s['valid_bertso_rate']:5.1f}% "
+            f"(strict={100*s['strict_valid_bertso_rate']:5.1f}%) | "
             f"syl_acc={100*s['line_syllable_acc']:5.1f}% | "
-            f"rhyme={100*s['valid_rhyme_rate']:5.1f}% (rich={100*s['rich_rhyme_rate']:4.1f}%) | "
+            f"rhyme={100*s['valid_rhyme_rate']:5.1f}% "
+            f"(all={100*s['all_rhyme_rate']:4.1f}%, rich={100*s['rich_rhyme_rate']:4.1f}%) | "
             f"potto={100*s['potto_rate']:4.1f}% | rew={s['mean_reward']:5.2f} | "
             f"d2={d['distinct_2']:.3f} uniq_rhyme={d['unique_rhyme_ratio']:.3f} | "
             f"lat={s.get('mean_latency_s', 0.0):.2f}s"

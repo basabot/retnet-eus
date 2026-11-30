@@ -114,8 +114,9 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
     if not raw_lines or all(not ln for ln in raw_lines):
         return {
             "reward": -5.0, "exact_syllables": 0, "total_lines": len(pattern),
-            "has_potto": False, "valid_rhyme": False, "rich_rhyme": False,
-            "has_poor_rhyme": True, "is_valid_bertso": False, "eval": None,
+            "has_potto": False, "valid_rhyme": False, "all_rhyme": False,
+            "rich_rhyme": False, "has_poor_rhyme": True,
+            "is_valid_bertso": False, "is_strict_valid_bertso": False, "eval": None,
         }
 
     lines = raw_lines[:len(pattern)]
@@ -171,15 +172,22 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
         and ev["valid_rhyme"]
         and not ev["has_potto"]
     )
+    is_strict_valid = (
+        is_valid
+        and exact_syl == len(pattern)
+        and ev["all_rhyme"]
+    )
     return {
         "reward": float(total),
         "exact_syllables": exact_syl,
         "total_lines": len(pattern),
         "has_potto": ev["has_potto"],
         "valid_rhyme": ev["valid_rhyme"],
+        "all_rhyme": ev["all_rhyme"],
         "rich_rhyme": ev["rich_rhyme"],
         "has_poor_rhyme": ev["has_poor_rhyme"],
         "is_valid_bertso": is_valid,
+        "is_strict_valid_bertso": is_strict_valid,
         "planned_oinak": planned_oinak,
         "eval": ev,
     }
@@ -281,7 +289,8 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
         force_newline = [False] * K
         for c in range(K):
             if done[c]:
-                rows[c, 10] = 50.0                          # dummy '\n' for finished rows
+                rows[c].fill_(-1e9)
+                rows[c, 10] = 0.0                           # dummy '\n' for finished rows
                 continue
             if not bufs[c]:
                 # Prevent empty lines or premature <|endoftext|> before meter completes
@@ -295,7 +304,8 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
                     abandoned[c] = True
                     done[c] = True
                     bufs[c].append(10)
-                    rows[c, 10] = 50.0
+                    rows[c].fill_(-1e9)
+                    rows[c, 10] = 0.0
                     continue
                 if newline_boost > 0.0 and lo <= target_syl <= hi:
                     can_boost = True
@@ -315,10 +325,12 @@ def _sample_candidate_lines(model: RetNetModel, states: list[torch.Tensor],
         lp_l = lp.tolist()
         for c in range(K):
             if done[c]:
+                nxt_l[c] = 10                               # guarantee '\n' fed to state
                 continue
             b_, l_ = nxt_l[c], lp_l[c]
             if force_newline[c] and b_ != 10:
                 b_, l_ = 10, 0.0      # force line termination at the byte budget
+                nxt_l[c] = 10         # keep recurrent state synced with bufs[c]
             bufs[c].append(b_)
             sum_logp[c] += l_
             if b_ == 10:
@@ -515,9 +527,11 @@ def generate_guided_bertso(
             "exact_syllables": reward_info["exact_syllables"],
             "total_lines": reward_info["total_lines"],
             "valid_rhyme": reward_info["valid_rhyme"],
+            "all_rhyme": reward_info["all_rhyme"],
             "rich_rhyme": reward_info["rich_rhyme"],
             "has_potto": reward_info["has_potto"],
             "is_valid_bertso": reward_info["is_valid_bertso"],
+            "is_strict_valid_bertso": reward_info["is_strict_valid_bertso"],
             "state_clones": state_clones,
             "eval": reward_info["eval"],
         }
