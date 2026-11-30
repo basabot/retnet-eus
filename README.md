@@ -56,7 +56,8 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - The base prose model stays strictly blind to poetry.
    - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,508 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT**, **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
-   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n` with early abandon and `\n` boosting, scores $K$ candidate lines, and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (reporting formal validity rate, prosody accuracy, and `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`. *(Preliminary 5.3M prototype validated: SFT `dev_bpb` 3.02 → 1.48 monotonic with 91.7% guided RFT pass rate; 85M HPC training pending).*
+   - **O(1) State-Cloning Guided Decoding & Pure-vs-Hybrid Benchmark:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent` (vectorised top-p sampling, early abandon, rhyme-gated `\n` boosting), and commits only the best valid line. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; formal validity rate, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
+   - **Preliminary 5.3M prototype (SFT checkpoint, held-out 100 prompts, K=8, T=0.85):** pure LM **0.0 %** valid bertsos (syllable acc. 27.3 %), `[OINAK]`-only 0.0 % (46.3 %), **Hybrid O(1): 13.0 % valid** (syllable acc. **92.4 %**, valid rhyme 18.0 %, potto 0.0 %; per meter: zortziko_handia 24 %, zortziko_txikia 16 %, hamarreko_txikia 8 %, hamarreko_handia 4 %; `distinct-3` 0.979, unique-rhyme 0.78, mean Jaccard 0.065). SFT `dev_bpb` 3.03 → **1.44**. RFT/STaR and GRPO were evaluated and are **opt-in** (not in the default E2E): at 5M both raised dev_bpb and lowered held-out validity (RFT hybrid 3.1 %), so the reward signal is too noisy at this scale. 85M HPC training pending. Reports: `data/eval/suite_5m_*.json`.
 
 ---
 
@@ -71,7 +72,7 @@ flowchart LR
     E --> F["12x RetNet / GLA / DeltaNet\nRoPE + QK-Norm + GroupNorm + Swish"]
     F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
     C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
-    F --> I["Phase 3: Bertsolaritza\nSFT [OINAK] + RFT / GRPO"]
+    F --> I["Phase 3: Bertsolaritza\nSFT [OINAK] (RFT/GRPO opt-in)"]
     I --> J["O(1) State-Cloning Decoder\n(~3.1 MB state · bertso_eval.py)"]
 ```
 
@@ -101,7 +102,7 @@ Requires a local `data/corpus/split/` and `data/bertsos_raw.jsonl`:
 # Fast 1-2 min integration smoke (pretrain -> SFT -> GRPO -> O(1) guided decode)
 bash scripts/run_local_e2e.sh --quick
 
-# Real ~5.3M prototype run in one afternoon (~2-3 h on GTX 1650 4 GB)
+# Real ~5.3M prototype run in one afternoon (~2h 50m on GTX 1650 4 GB, SFT only)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 

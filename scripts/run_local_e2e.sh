@@ -8,7 +8,8 @@
 #
 # Modes:
 #   bash scripts/run_local_e2e.sh --quick       # ~1-2 min (integration smoke)
-#   bash scripts/run_local_e2e.sh --afternoon   # ~3h 15m  (~5.0M prototype, ~287 MB)
+#   bash scripts/run_local_e2e.sh --afternoon   # ~2h 50m  (~5.0M prototype, ~287 MB)
+#                                                  (SFT only; RFT/GRPO are opt-in ablations)
 # ==============================================================================
 set -euo pipefail
 
@@ -22,17 +23,15 @@ if [[ "$MODE" == "--quick" ]]; then
   PRE_LOG=2; PRE_EVAL=4; PRE_CKPT=8
   PRE_EXTRA=(--gradient-checkpointing --dtype bf16)
   SFT_STEPS=8; SFT_WARMUP=2; SFT_BS=4; SFT_DTYPE=bf16
-  RFT_SAMPLES=2; RFT_CANDS=2; RFT_STEPS=4; RFT_DTYPE=bf16
   GEN_CANDS=3
 elif [[ "$MODE" == "--afternoon" ]]; then
   # 5.00M prototype tuned for GTX 1650 (measured: 291 ms/step, 28.1k B/s, 1.24 GB VRAM)
-  # Pretrain: 35,000 steps * 8,192 B = 286.7 MB (~2h 55m) + SFT (~3m) + RFT (~10m)
+  # Pretrain: 35,000 steps * 8,192 B = 286.7 MB (~2h 50m) + SFT (~25m at 2500 steps)
   D=256; L=6; H=8; FFN=640; SEQ=512; CHUNK=256
   PRE_STEPS=35000; PRE_WARMUP=500; PRE_DECAY=3500; PRE_BS=8; PRE_ACC=2; PRE_LR=1e-3
   PRE_LOG=200; PRE_EVAL=3500; PRE_CKPT=5000
   PRE_EXTRA=(--dtype fp32 --compile)
-  SFT_STEPS=600; SFT_WARMUP=50; SFT_BS=8; SFT_DTYPE=fp32
-  RFT_SAMPLES=32; RFT_CANDS=8; RFT_STEPS=100; RFT_DTYPE=fp32
+  SFT_STEPS=2500; SFT_WARMUP=100; SFT_BS=8; SFT_DTYPE=fp32
   GEN_CANDS=12
 else
   echo "Usage: bash scripts/run_local_e2e.sh [--quick | --afternoon]" >&2
@@ -57,7 +56,12 @@ $PY scripts/train.py \
   --checkpoint-every "$PRE_CKPT" --eval-windows-per-estratum 8 \
   --checkpoint-dir "$OUT_ROOT/base"
 
-echo "[3/4] Bertsolarismo fine-tuning: SFT (masked header + [OINAK]) -> RFT/STaR..."
+echo "[3/4] Bertsolarismo fine-tuning: SFT (masked header + [OINAK])..."
+# NOTE: RFT/STaR (--mode rft) is intentionally NOT part of the default E2E:
+# on the 5M prototype it raised dev_bpb (1.4381 -> 1.5075) and dropped held-out
+# hybrid validity (12.5% -> 3.1%); GRPO is also off by default (reward noise at
+# 8 samples/step). Run them explicitly for ablations:
+#   $PY scripts/finetune_bertsos.py --mode rft --sft-checkpoint "$OUT_ROOT/bertso/bertso_sft_best.pt" ...
 $PY scripts/finetune_bertsos.py --mode sft \
   --base-checkpoint "$OUT_ROOT/base/final.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
@@ -68,16 +72,6 @@ $PY scripts/finetune_bertsos.py --mode sft \
   --eval-every "$(( SFT_STEPS / 5 > 0 ? SFT_STEPS / 5 : 1 ))" \
   --out-dir "$OUT_ROOT/bertso"
 
-$PY scripts/finetune_bertsos.py --mode rft \
-  --sft-checkpoint "$OUT_ROOT/bertso/bertso_sft_best.pt" \
-  --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
-  --retention-mode gated --dtype "$RFT_DTYPE" \
-  --seq-len "$SEQ" --chunk-size "$CHUNK" --batch-size "$SFT_BS" \
-  --rft-samples "$RFT_SAMPLES" --rft-candidates "$RFT_CANDS" \
-  --max-steps "$RFT_STEPS" --warmup-steps 5 --lr 1e-4 \
-  --log-every "$(( RFT_STEPS / 4 > 0 ? RFT_STEPS / 4 : 1 ))" \
-  --eval-every "$RFT_STEPS" --out-dir "$OUT_ROOT/bertso"
-
 echo "[4/4] O(1) generation comparison (base prose vs unguided vs guided bertso)..."
 echo "--- Base (prose) ---"
 $PY scripts/generate.py --checkpoint "$OUT_ROOT/base/final.pt" \
@@ -85,13 +79,13 @@ $PY scripts/generate.py --checkpoint "$OUT_ROOT/base/final.pt" \
   --retention-mode gated --prompt "Euskara " --max-bytes 160 --temperature 0.8
 
 echo "--- Bertso unguided (candidates=1) ---"
-$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_rft_best.pt" \
+$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_sft_best.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
   --retention-mode gated --meter zortziko_handia \
   --gaia "Negua iritsi da herrira" --candidates 1
 
 echo "--- Bertso O(1) line-guided (candidates=$GEN_CANDS) ---"
-$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_rft_best.pt" \
+$PY scripts/generate_bertso.py --checkpoint "$OUT_ROOT/bertso/bertso_sft_best.pt" \
   --hidden-dim "$D" --num-layers "$L" --num-heads "$H" --ffn-dim "$FFN" \
   --retention-mode gated --meter zortziko_handia \
   --gaia "Negua iritsi da herrira" --candidates "$GEN_CANDS"

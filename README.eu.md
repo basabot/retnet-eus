@@ -51,7 +51,7 @@
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
    - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.508 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT**, **RFT / STaR** eta aukerako **GRPO**.
    - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
-   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan balidatua: SFT `dev_bpb` 3,02 → 1,48 monotonikoa, %91,7 RFT gainditze-tasa; 85M HPC entrenamendua egiteke).*
+   - **O(1) Egoera-Klonazioa eta Ebaluazio Suitea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k egoera `\n` bakoitzean klonatzen du (*early abandon* + `\n` boost-arekin). `scripts/eval_bertso_suite.py`-k **LM puroa** vs **`[OINAK]`** vs **Hibrido O(1)** neurtzen ditu BDB dev-eko 100 prompt finkotan (bertso baliozkoen tasa + `distinct-n`/errima aniztasuna), `eval_hf_bpb.py`-rekin zuzenean konparagarri. *(5,3M prototipoan, 100 prompt held-out, K=8, T=0,85: LM puroa **%0,0** baliozko, `[OINAK]` soilik %0,0, **Hibrido O(1) %13,0** baliozko — silaba-akuratasuna %92,4, errima baliozkoa %18,0, potto %0,0; metroka: zortziko_handia %24, zortziko_txikia %16, hamarreko_txikia %8, hamarreko_handia %4; `distinct-3` 0,979. SFT `dev_bpb` 3,03 → **1,44**. RFT/GRPO aukerakoak dira soilik: 5M-an dev_bpb igo eta baliozkotasuna jaitsi zuten; 85M HPC entrenamendua egiteke).*
 
 ---
 
@@ -79,7 +79,7 @@ python3 -m venv .venv
 # 1-2 minutuko integrazio-proba azkarra (pretrain -> SFT -> GRPO -> O(1) dekodifikazio gidatua)
 bash scripts/run_local_e2e.sh --quick
 
-# ~5,3M prototipo erreala arratsalde batean (~2-3 ordu GTX 1650 4 GB batean)
+# ~5,3M prototipo erreala arratsalde batean (~2h 50m GTX 1650 4 GB batean, SFT soilik)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 
