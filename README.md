@@ -7,7 +7,7 @@
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
-Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameters)** for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)**, **Gated Linear Attention (GLA)**, and **Gated DeltaNet** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline**, an external **Hugging Face upper-bound evaluator** (`HiTZ/Latxa-Qwen3.5-2B`), and a downstream **Bertsolarismo** (improvised Basque verse) SFT + RFT/GRPO + O(1) state-cloning guided decoding suite.
+Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameters)** for **Basque (*euskara*)** built from scratch in PyTorch on **Multi-Scale Retention (RetNet)**, **Gated Linear Attention (GLA)**, and **Gated DeltaNet** — with no BPE tokenizer and no `nn.Embedding` lookup table in the identity model — accompanied by a fair non-embedding-matched **BPE Transformer baseline**, an external **Hugging Face upper-bound evaluator** (`HiTZ/Latxa-Qwen3.5-2B`), and a downstream **Bertsolaritza** (improvised Basque verse) SFT + RFT/GRPO + O(1) state-cloning guided decoding suite.
 
 ---
 
@@ -24,7 +24,7 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    | `xlm-roberta-base` (multilingual) | 250k | 3.95 | −20% |
    | `gpt2` (English lower-bound reference) | 50k | 2.46 | −50% |
 
-   Operating directly on raw UTF-8 bytes eliminates tokenizer fragmentation by construction and exposes the sub-character phonetic/orthographic structure required for **syllable counting and rhyme** (Bertsolarismo).
+   Operating directly on raw UTF-8 bytes eliminates tokenizer fragmentation by construction and exposes the sub-character phonetic/orthographic structure required for **syllable counting and rhyme** (Bertsolaritza).
 
 2. **Audited Open-License Base Corpus (3.876 GB net, 0.05% LID contamination, 0.000% dev/train leakage):**
    - Built via [`scripts/build_latxa.py`](scripts/build_latxa.py) by streaming [`HiTZ/latxa-corpus-v2`](https://huggingface.co/datasets/HiTZ/latxa-corpus-v2) with a strict commercial-safe open-license allowlist (`CC-BY-SA`, `CC-BY`, `CC0`, `Public Domain`, plus Basque Parliament `parleus` proceedings — rejecting `NC`, `ND`, missing licenses, legal gazettes, and bertso/poetry domains so the base model remains poetry-blind).
@@ -71,7 +71,7 @@ flowchart LR
     E --> F["12x RetNet / GLA / DeltaNet\nRoPE + QK-Norm + GroupNorm + Swish"]
     F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
     C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
-    F --> I["Phase 3: Bertsolarismo\nSFT [OINAK] + RFT / GRPO"]
+    F --> I["Phase 3: Bertsolaritza\nSFT [OINAK] + RFT / GRPO"]
     I --> J["O(1) State-Cloning Decoder\n(~3.1 MB state · bertso_eval.py)"]
 ```
 
