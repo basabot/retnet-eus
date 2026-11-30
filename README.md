@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-238%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-239%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -97,7 +97,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (238 offline tests, no corpus or network needed)
+### 2. Verification & Tests (239 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -230,7 +230,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 238 offline pytest unit & regression tests
+└── tests/                       # 239 offline pytest unit & regression tests
 ```
 
 ---

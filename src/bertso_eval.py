@@ -146,14 +146,41 @@ def split_stanzas(bertso_text: str) -> list[list[str]]:
 
 
 def normalize_rhyme_phonetics(word: str) -> str:
-    """Normalize valid Basque bertsolarismo phonetic equivalence classes."""
+    """Normalize Basque bertsolaritza phonetic & orthographic equivalence classes.
+
+    Covers both euskara batua and classic/dialectal transcriptions (BDB/Armiarma):
+      - Classic orthography & loanwords: ``ch -> tx``, ``qu(+e/i) -> k``,
+        ``c(+e/i) -> s``, ``c -> k``, ``v -> b``, ``w -> u``, silent ``h -> ""``.
+      - Oral/classic glide: ``iy(+V) -> i`` (``erriya/herria``, ``mendiyan/mendian``)
+        and word-final ``y -> i`` (``whisky/wiski``).
+      - Palatalization: ``([aeou])in(?=[aeiou]) -> \\1n`` and ``ñ -> n``
+        (``oina/oña``, ``baina/baña/azaña``, ``mina/miña``);
+        ``([aeou])il(?=[aeiou]) -> \\1l`` and ``ll -> l``
+        (``maila/mailla``, ``madrilla/pantorrila``, ``isillik/zintzilik``).
+      - Standard classes: stops ``b/p -> p``, ``d/t -> t``, ``g/k -> k``,
+        nasals ``m/n/ñ -> n``, liquids ``rr/ll/l/r -> r``, geminates
+        ``tt/dd -> t``, ``nn -> n``, and sibilants ``tx/ts/tz/s/z/x -> S``.
+    """
     w = _strip_accents(word.lower())
     w = re.sub(r"[^a-zñ]", "", w)
+    w = w.replace("ch", "tx")
+    w = re.sub(r"qu(?=[ei])", "k", w)
+    w = re.sub(r"c(?=[ei])", "s", w)
+    w = w.replace("c", "k").replace("v", "b").replace("w", "u")
+    w = w.replace("h", "")
+    w = re.sub(r"iy(?=[aeiou])", "i", w)
+    w = re.sub(r"y$", "i", w)
+    w = w.replace("ñ", "n").replace("ll", "l")
+    w = re.sub(r"([aeou])in(?=[aeiou])", r"\1n", w)
+    w = re.sub(r"([aeou])il(?=[aeiou])", r"\1l", w)
     w = w.replace("b", "p").replace("d", "t").replace("g", "k")
     w = w.replace("m", "n").replace("rr", "r").replace("l", "r")
+    w = re.sub(r"t{2,}", "t", w)
+    w = re.sub(r"n{2,}", "n", w)
+    w = re.sub(r"r{2,}", "r", w)
     for sib in ("tx", "ts", "tz", "s", "z", "x"):
         w = w.replace(sib, "S")
-    return w.replace("h", "")
+    return w
 
 
 def syllable_rhyme_tail(word: str) -> str:

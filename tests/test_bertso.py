@@ -872,3 +872,40 @@ def test_guided_decoding_with_rhyme_lexicon_keeps_state_synced():
     )
     assert len(res["lines"]) == 4
     assert "is_strict_valid_bertso" in res
+
+
+def test_rhyme_phonetics_palatalization_classic_orthography_and_glides():
+    """Phonetic normalizer aligns batua vs classic/oral Basque (in/ñ, il/ll, iy/i, v/b, c/qu/ch, tt/dd)."""
+    from src.bertso_eval import check_rhyme_quality, syllable_rhyme_tail
+
+    # Palatalization: oina/oña, baina/baña/azaña/alajaina, mina/miña, samiñean/eginean/egunean
+    for words in (
+        ["oina", "oña", "oiña"],
+        ["baina", "baña", "baiña", "azaña", "alajaina"],
+        ["mina", "miña"],
+        ["egunean", "zortzigarrenean", "samiñean", "eginean"],
+        ["maila", "mailla", "malla"],
+        ["madrilla", "billa", "armilla", "pantorrila"],
+        ["isillik", "zintzilik", "bizirik", "merezirik"],
+        # Classic/oral glide iy+V -> i+V and word-final y -> i
+        ["erriya", "herria", "berriya", "berria"],
+        ["biziya", "bizia", "guziya", "guzia"],
+        ["mendiyan", "mendian", "erdiyan", "erdian"],
+        ["biyar", "bihar"],
+        ["whisky", "wiski"],
+        # Classic orthography & loanwords (v/b, ch/tx, qu/k, c/k, c+e/i->s, geminates tt/dd)
+        ["maravilla", "marabilla"],
+        ["echian", "etxian"],
+        ["baquia", "bakia"],
+        ["beca", "beka"],
+        ["vasco", "basko"],
+        ["kitto", "mito"],
+        ["maddi", "madi"],
+    ):
+        q = check_rhyme_quality(words)
+        assert q["all_rhyme"] is True, f"Expected all_rhyme for {words}"
+        assert q["rich_rhyme"] is True, f"Expected rich_rhyme for {words}"
+
+    # Word-final -in/-il without following vowel must NOT collapse (zain != izan, zail != gail? wait: zail != sar)
+    assert syllable_rhyme_tail("zain") != syllable_rhyme_tail("izan")
+    assert syllable_rhyme_tail("zail") != syllable_rhyme_tail("behar")
