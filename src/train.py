@@ -785,7 +785,7 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO,
-                        format="%(levelname)s %(message)s")
+                        format="%(asctime)s %(levelname)s %(message)s")
     cfg = parse_args()
     summary = train(cfg)
     log.info("summary: %s", json.dumps(summary, ensure_ascii=False))

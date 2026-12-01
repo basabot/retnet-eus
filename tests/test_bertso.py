@@ -906,7 +906,7 @@ def test_rhyme_phonetics_palatalization_classic_orthography_and_glides():
         assert q["all_rhyme"] is True, f"Expected all_rhyme for {words}"
         assert q["rich_rhyme"] is True, f"Expected rich_rhyme for {words}"
 
-    # Word-final -in/-il without following vowel must NOT collapse (zain != izan, zail != gail? wait: zail != sar)
+    # Word-final -in/-il without a following vowel must NOT collapse (zain != izan, zail != behar)
     assert syllable_rhyme_tail("zain") != syllable_rhyme_tail("izan")
     assert syllable_rhyme_tail("zail") != syllable_rhyme_tail("behar")
 

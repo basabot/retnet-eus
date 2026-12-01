@@ -320,7 +320,8 @@ def parse_args(argv: list[str] | None = None) -> BPETrainingConfig:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
     cfg = parse_args()
     summary = train_bpe(cfg)
     log.info("BPE summary: %s", json.dumps(summary, ensure_ascii=False))

@@ -82,7 +82,7 @@ class StratifiedDevEvaluator:
         return np.asarray(self._mm[s:s + self.seq_len + 1])
 
     @torch.no_grad()
-    def evaluate(self, model, device=None, batch_size: int = 4,
+    def evaluate(self, model, device=None,
                  autocast_dtype: torch.dtype | None = None) -> dict:
         was_training = model.training
         model.eval()

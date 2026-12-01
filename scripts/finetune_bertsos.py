@@ -610,7 +610,8 @@ def _parse_dtype(s: str) -> torch.dtype:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", default="sft", choices=["sft", "rft", "grpo"])
     ap.add_argument("--base-checkpoint", default=None,
