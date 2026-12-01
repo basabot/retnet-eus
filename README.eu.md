@@ -89,7 +89,7 @@ python3 -m venv .venv
 # 1-2 minutuko integrazio-proba azkarra (pretrain -> SFT -> O(1) dekodifikazio gidatua)
 bash scripts/run_local_e2e.sh --quick
 
-# ~5,3M prototipo erreala arratsalde batean (~3h 15m GTX 1650 4 GB batean, SFT soilik)
+# ~5,3M prototipo erreala arratsalde batean (~3h 45m GTX 1650 4 GB batean, SFT soilik)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 

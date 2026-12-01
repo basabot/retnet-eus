@@ -116,7 +116,7 @@ Requires a local `data/corpus/split/` and `data/bertsos_raw.jsonl`:
 # Fast 1-2 min integration smoke (pretrain -> SFT -> O(1) guided decode)
 bash scripts/run_local_e2e.sh --quick
 
-# Real ~5.3M prototype run in one afternoon (~3h 15m on GTX 1650 4 GB, SFT only)
+# Real ~5.3M prototype run in one afternoon (~3h 45m on GTX 1650 4 GB, SFT only)
 bash scripts/run_local_e2e.sh --afternoon
 ```
 
