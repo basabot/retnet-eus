@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-239%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-270%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -51,12 +51,17 @@
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
    - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.512 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, gaizki etiketatutako hitz bakarreko bertso-lerroak berreskuratu, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT** (`--oinak-dropout` aukerakoarekin), **RFT / STaR** eta aukerako **GRPO**.
    - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
-   - **O(1) Egoera-Klonazioa, `[OINAK]` Gidatua eta Byte-Mailako Errima Triea:** egoera errekurrentea **~3,1 MB** soilik denez (luzerarekiko konstantea), `scripts/generate_bertso.py`-k `[OINAK]` goibururik onena hautatzen du `B=K` batch batean, bertso-lerroko $K$ hautagaiak batera sortzen ditu eta lerro bikoitien amaierako hitza silaba-zehatzeko eta pottorik gabeko byte-mailako errima triearekin (`RhymeLexicon`, `train` zatitik soilik eraikia) gidatzen du, jatorrizko LM log-probabilitateekin ordenatuz. *(5,3M prototipoan, 100 prompt held-out, `K=8, T=0,85`, SFT `dev_bpb` 3,03 → **1,44**):*
+   - **O(1) Egoera-Klonazioa, `[OINAK]` Gidatua eta Byte-Mailako Errima Triea:** egoera errekurrentea **~2,4 MB** soilik denez 85M-n (12 geruza × 12 buru × 64×64 fp32 = 2.359.296 byte, luzerarekiko konstantea), `scripts/generate_bertso.py`-k `[OINAK]` goibururik onena hautatzen du `B=K` batch batean, bertso-lerroko $K$ hautagaiak batera sortzen ditu eta lerro bikoitien amaierako hitza silaba-zehatzeko eta pottorik gabeko byte-mailako errima triearekin (`RhymeLexicon`, `train` zatitik soilik eraikia) gidatzen du, jatorrizko LM log-probabilitateekin ordenatuz. *(5,3M prototipoan, 100 prompt held-out, `K=8, T=0,85`, SFT `dev_bpb` 3,03 → **1,44**):*
      - **LM puroa:** %0,0 baliozko (silabak %27,3, errima %1,0)
      - **`[OINAK]` soilik:** %0,0 baliozko (silabak %46,3, errima %5,0)
      - **Hibrido O(1) (trierik gabe):** %13,0 baliozko (%2,0 zorrotza; silabak %92,4, errima %18,0, aberatsa %3,0, potto %0,0; 9,4 s)
      - **Hibrido O(1) + `[OINAK]` gidatua + Errima Triea:** **%100,0 baliozko** (**%99,0 zorrotza**; silabak **%99,9**, errima **%100,0**, errima aberatsa **%90,0**, potto **%0,0**, `distinct-3` **0,985**, `uniq_rhyme` **0,882**, **7,2 s**).
-     *(Prosodia formala dekodifikatzailean bermatuta dago; koherentzia semantikoa eta gaiekiko fideltasuna 85M H100 entrenamenduarekin eskalatuko dira. RFT/GRPO aukerakoak dira).*
+     *(Prosodia formala dekodifikatzailean betearazten da; koherentzia semantikoa eta gaiekiko fideltasuna 85M H100 entrenamenduarekin eskalatuko dira. RFT/GRPO aukerakoak dira).*
+
+     **Emaitza hauek nola irakurri (zuzenketaren aurreko zenbakiak, birsortzekoak):**
+     - *Entrenamendua:* checkpoint hau `--seq-len 512`rekin doitu zen; uneko packean neurtuta, balio horrek bertso-lerroen %44,7 eta estrofen %69ko amaierako `<|endoftext|>` entrenamendutik kanpo uzten ditu (zuzenduta: balio lehenetsia 1536 da orain, eta `finetune_bertsos.py`-k edozein mozketa erregistratzen du). Gainera, checkpointa uneko packa baino lehenagokoa da, eta lehen hiru lerroak beste txosten batetik datoz (`suite_5m_sft_newpack_100p_k8.json`, baliozkotasun zorrotzaren eremurik gabea), ez azken lerroaren txostenetik (`suite_5m_sft_newpack_trie_100p_k8.json`; gordetako testuak uneko egiaztatzailearekin berriz puntuatuta: %100 / %99 / %89 errima aberatsa).
+     - *Metrika:* dekodifikatzaile hibridoak puntuazio hauek ematen dituen egiaztatzaile determinista berarekin hautatzen ditu hautagaiak; beraz, %100 / %99 horrek **egiaztatzaile horren araberako bilaketa murriztuaren arrakasta** neurtzen du, ez modu independentean epaitutako prosodia. LM puroak eta `[OINAK]` soilik moduak lagin bakarra sortzen dute; hibridoak lerroko $K$ hautagairen artean aukeratzen du (falta da oraindik $K$ hautagairen arteko onena hautatzen duen LM puruaren baselinea).
+     - *Promptak:* 100 promptak dokumentuaren `id`aren arabera daude held-out, baina dekodifikatzailea doitzeko ere multzo bera erabili da, eta 100 `[GAIA]`tik 16 hitzez hitz agertzen dira entrenamenduko estrofetan.
 
 ---
 
@@ -70,7 +75,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (239 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (270 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -90,7 +95,7 @@ bash scripts/run_local_e2e.sh --afternoon
 
 ### 4. HPC Entrenamendu Sekuentzia (~85M)
 
-Erabili [`scripts/run_hpc_85m.sh`](scripts/run_hpc_85m.sh) jaurtitzaile idempotente eta berrekigarria (`bash scripts/run_hpc_85m.sh --stage check`, ondoren `--stage all` edo etapa solteak `smoke|mfu|ab|pretrain|bpe|sft|eval`), edo ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`latxa_open`-en ~2,5 epokatarako kalibratua: 37.000 pauso GLA-n / 30.000 pauso BPE-n).
+Erabili [`scripts/run_hpc_85m.sh`](scripts/run_hpc_85m.sh) jaurtitzaile idempotente eta berrekigarria (`bash scripts/run_hpc_85m.sh --stage check`, ondoren `--stage all` edo etapa solteak `smoke|mfu|ab|pretrain|bpe|sft|eval`), edo ikusi komando zehatzak [README.md](README.md#4-hpc-training-protocol-85m-scale) atalean (`latxa_open`-en ~9,7 GB ikusteko kalibratua ≈ corpusa 2,5 aldiz: 37.000 pauso GLA-n / 30.000 pauso BPE-n, Muon + WSD errezeta berarekin; leihoak ausaz eta itzulerarekin lagintzen direnez, "epoka" kopuru nominala da: byteen ≈ e^-2,5 ≈ %8 ez da inoiz ikusten). Bertsoen SFTak `--seq-len 1536` erabiltzen du (512rekin bertso-lerroen %44,7 mozten zen). `step_*.pt` batetik `MAX_STEPS` handiago batekin berrekitean WSD ordokia luzatzen da: egutegia beti uneko parametroetatik dator, eta checkpointarekiko edozein alde WARNING gisa erregistratzen da.
 
 ---
 

@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-239%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-270%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -56,7 +56,7 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - The base prose model stays strictly blind to poetry.
    - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,512 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, mis-tagged single-word verse lines restored, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT** (with optional `--oinak-dropout`), **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
-   - **O(1) State-Cloning Guided Decoding & Byte-Level Rhyme Trie:** Because the full recurrent state is only **~3.1 MB** at 85M (constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, selects the strongest rhyming/potto-free `[OINAK]` prefix in one `B=K` batch, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent`, and constrains closing words of rhyming lines through an exact-syllable, potto-free byte-level rhyme trie (`RhymeLexicon`, built train-only from `bertsos_manifest.jsonl`, zero dev leakage) while ranking fluency under unmasked LM log-probabilities. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
+   - **O(1) State-Cloning Guided Decoding & Byte-Level Rhyme Trie:** Because the full recurrent state is only **~2.4 MB** at 85M (12 layers × 12 heads × 64×64 fp32 = 2,359,296 bytes, constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, selects the strongest rhyming/potto-free `[OINAK]` prefix in one `B=K` batch, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent`, and constrains closing words of rhyming lines through an exact-syllable, potto-free byte-level rhyme trie (`RhymeLexicon`, built train-only from `bertsos_manifest.jsonl`, zero dev leakage) while ranking fluency under unmasked LM log-probabilities. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
    - **Preliminary 5.3M prototype (SFT checkpoint, `dev_bpb` 3.03 → 1.44; 100 held-out prompts, `K=8, T=0.85`):**
 
      | Decoding Mode | Valid (relaxed) | Strict valid | Syllable acc. | Valid rhyme (rich) | Potto | `distinct-3` | `uniq_rhyme` | Latency |
@@ -66,7 +66,12 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
      | Hybrid O(1) (no trie) | 13.0 % | 2.0 % | 92.4 % | 18.0 % (3.0 %) | 0.0 % | 0.979 | 0.780 | 9.4 s |
      | **Hybrid O(1) + Guided `[OINAK]` + Rhyme Trie** | **100.0 %** | **99.0 %** | **99.9 %** | **100.0 % (90.0 %)** | **0.0 %** | **0.985** | **0.882** | **7.2 s** |
 
-     Formal prosody (meter, 2-vowel rich rhyme, zero potto) is solved at the decoder level without sacrificing lexical/rhyme diversity (`unique_stanza = 1.0`, `mean_jaccard = 0.059`); semantic fluency and topic coherence are now the primary reason to scale from 5.3M to **85M on 1× H100** over `latxa_open`. RFT/STaR (`run_rft` now strictly requires `is_valid_bertso`) and GRPO remain opt-in. Reports: `data/eval/suite_5m_*.json`.
+     **How to read this table (pre-fix numbers, to be regenerated):**
+     - *Training:* this checkpoint was fine-tuned with `--seq-len 512`; measured on the current pack, that setting never supervises 44.7 % of the verse lines nor the closing `<|endoftext|>` of 69 % of the stanzas (fixed: the default is now 1536 and `finetune_bertsos.py` logs any truncation). The checkpoint also predates the current pack, and rows 1–3 come from a different report (`suite_5m_sft_newpack_100p_k8.json`, which stores no strict-validity field) than the last row (`suite_5m_sft_newpack_trie_100p_k8.json`; re-scoring its stored texts with the current verifier gives 100 % / 99 % / 89 % rich).
+     - *Metric:* the hybrid decoder selects candidates with the same deterministic verifier that produces these scores, so 100 % / 99 % measures **constrained-search success under that verifier**, not independently judged prosody. The pure and `[OINAK]` rows draw one sample, while the hybrid picks among $K$ candidates per line (a best-of-$K$ reranked pure-LM baseline is still missing).
+     - *Prompts:* the 100 prompts are held out by document `id`, but they are also the set the decoder was iterated on, and 16 of the 100 `[GAIA]` strings also occur verbatim in training stanzas.
+
+     Formal prosody (meter, 2-vowel rich rhyme, zero potto) is enforced at the decoder level without sacrificing lexical/rhyme diversity (`unique_stanza = 1.0`, `mean_jaccard = 0.059`); semantic fluency and topic coherence are now the primary reason to scale from 5.3M to **85M on 1× H100** over `latxa_open`. RFT/STaR (`run_rft` now strictly requires `is_valid_bertso`) and GRPO remain opt-in. Reports: `data/eval/suite_5m_*.json`.
 
 ---
 
@@ -82,7 +87,7 @@ flowchart LR
     F --> G["256 Byte Logits\n(Stratified Dev bits/byte)"]
     C --> H["Fair BPE Baseline (32k)\n84.95M non-emb · exact bpb"]
     F --> I["Phase 3: Bertsolaritza\nSFT [OINAK] (RFT/GRPO opt-in)"]
-    I --> J["O(1) State-Cloning Decoder\n(~3.1 MB state · bertso_eval.py)"]
+    I --> J["O(1) State-Cloning Decoder\n(~2.4 MB state · bertso_eval.py)"]
 ```
 
 ---
@@ -97,7 +102,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (239 offline tests, no corpus or network needed)
+### 2. Verification & Tests (270 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -131,10 +136,11 @@ bash scripts/run_hpc_85m.sh --stage all
 # Optional ablations / matched baseline (same GPU after main run, or parallel via CUDA_VISIBLE_DEVICES)
 bash scripts/run_hpc_85m.sh --stage ab
 bash scripts/run_hpc_85m.sh --stage bpe
+# USE_FLA=1 is not exercised by the test suite (flash-linear-attention is optional); the smoke stage runs it first
 RETENTION_MODE=delta USE_FLA=1 bash scripts/run_hpc_85m.sh --stage all
 ```
 
-Or run each stage explicitly in strict order (every step targets `data/corpus/latxa_open/`, calibrated to ~2.5 epochs / ~9.7 GB seen):
+Or run each stage explicitly in strict order (every step targets `data/corpus/latxa_open/`, calibrated to ~9.7 GB seen ≈ 2.5× the corpus; windows are drawn i.i.d. with replacement, so "epochs" below is a nominal count: ≈ e^-2.5 ≈ 8 % of the bytes are never drawn). Resuming from a `step_*.pt` with a larger `MAX_STEPS` extends the WSD plateau: the schedule always comes from the current flags, and any difference from the checkpoint is logged as a WARNING.
 
 ```bash
 # 1. Overfit smoke gate (both input-layer arms on latxa_open; same graph as step 4:
@@ -166,7 +172,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
     --chunk-size 256 --num-workers 4 --gradient-checkpointing --compile \
     --checkpoint-dir data/hpc_85m_gated/base
 
-# 5. Fair BPE Transformer baseline (byte-matched ~2.5 epochs = 30,000 steps)
+# 5. Fair BPE Transformer baseline (byte-matched ~2.5 epochs = 30,000 steps; same Muon + WSD recipe as step 4)
 .venv/bin/python scripts/train_bpe_tokenizer.py --train-bin data/corpus/latxa_open/corpus_train.bin \
     --out data/models/bpe_eu_32k_latxa.json --mb 200 --vocab 32000
 .venv/bin/python scripts/train_bpe_baseline.py \
@@ -234,7 +240,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 239 offline pytest unit & regression tests
+└── tests/                       # 270 offline pytest unit & regression tests
 ```
 
 ---
