@@ -38,7 +38,7 @@ _SPEAKER_COLON_RE = re.compile(
 _SPEAKER_INIT_RE = re.compile(rf"^([A-ZÁÉÍÓÚÑ]\.\s+{_CAP_WORD})$")
 # Standalone single capitalized word: "Lizaso"
 _SPEAKER_SINGLE_RE = re.compile(r"^([A-ZÁÉÍÓÚÑ][a-zA-ZáéíóúñÁÉÍÓÚÑ'\-]{2,20})$")
-# Inline speaker prefix: "S. Jauregi: Ederrik baldin bada" or "Egaña: Urgul..."
+# Inline speaker prefix: "S. Jauregi: <verse line>" or "Egaña: <verse line>"
 _SPEAKER_INLINE_INIT_RE = re.compile(rf"^([A-ZÁÉÍÓÚÑ]\.\s+{_CAP_WORD}):\s+(.+)$")
 _SPEAKER_INLINE_WORD_RE = re.compile(rf"^({_CAP_WORD}):\s+(.+)$")
 
@@ -61,7 +61,7 @@ def _annotate_speaker_turns(lines: list[str], author_field: str) -> list[str]:
       - Standalone name with colon: ``Gaztelurrutia:``, ``I. Zelaia:``, ``J. Uria:``
       - Standalone initial + surname: ``A. Arzallus``
       - Standalone single name in multi-author sessions: ``Lizaso``
-      - Inline speaker prefix on verse 1: ``S. Jauregi: Ederrik...`` / ``Egaña: Urgul...``
+      - Inline speaker prefix on verse 1: ``S. Jauregi: <verse>`` / ``Egaña: <verse>``
 
     Always places a blank line BEFORE ``[TXANDA: X]`` and skips any blank lines
     immediately AFTER ``[TXANDA: X]`` so ``split_stanzas`` keeps the tag attached

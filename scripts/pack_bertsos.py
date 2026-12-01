@@ -45,7 +45,7 @@ _BAD_MARKERS = ("Neurria:", "Kokapena:", "XDZ - Xenpelar")
 _NON_SPEAKER_META = frozenset({
     "puntua", "doinua", "neurria", "iturria", "gaia", "oharra", "bertsoa",
 })
-# Parenthetical-only stage notes such as "(O. Iguarani buruz)" or "(txistulariak)"
+# Parenthetical-only stage notes such as "(norbaiti buruz)" or "(txistulariak)"
 _PAREN_LINE_RE = re.compile(r"^\s*\([^()]{1,80}\)\s*$")
 
 

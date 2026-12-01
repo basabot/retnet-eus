@@ -21,42 +21,43 @@ from src.bertso_eval import (
     split_stanzas,
 )
 
-# Real BDB fixture (Mañukorta, Tolosa 1986, Zortziko handia)
+# Synthetic fixture in the BDB page layout (Zortziko handia). The verse and all
+# metadata were written for this test suite: no BDB transcription is reproduced.
 _BDB_HTML = """
 <html><body>
 <h1>BDB Bertsolaritzaren datu-basea</h1>
 <div class="panel-body"><dl class="dl-horizontal">
  <dt>Kategoria</dt><dd>Bat-batekoa</dd>
  <dt>Lana</dt><dd>Bakarka gaia-emanda</dd>
- <dt>Jarritako gaia</dt><dd>Lorerik bilatu ezin duen erlea zara zu.</dd>
+ <dt>Jarritako gaia</dt><dd>Aspaldiko lagunak plazan elkartu zarete.</dd>
 </dl></div>
 <div class="panel-body"><dl class="dl-horizontal">
- <dt>Doinua</dt><dd>Zeru altuan zegoen Jaunak</dd>
+ <dt>Doinua</dt><dd>Adibide doinua</dd>
  <dt>Neurria / Estrofaren izena</dt><dd>Zortziko handia (hg) / Lau puntuko handia (ip)</dd>
 </dl></div>
 <div id="transkripzioa">
- <h4>1986-03-09 Tolosa Txapelketa 11:30 [Bertsoa] / Gregorio  Larrañaga "Mañukorta"</h4>
+ <h4>2000-01-01 Adibidea Txapelketa 11:30 [Bertsoa] / Jone  Adibide "Txoriñoa"</h4>
  <p>
   <span class="emaitza_sekzioa">Neurria:</span> Zortziko handia (hg) / Lau puntuko handia (ip)<br/>
   <span class="emaitza_sekzioa">Kokapena:</span> XDZ - Xenpelar Dokumentazio Zentroa
  </p>
  <hr/>
- Ni burrundaka mendirik mendi<br/>
- hor egiten naiz saiatu,<br/>
- hega txikikin nere hegara<br/>
- egun guztian nekatu,<br/>
- baina hala ta ere nere burua<br/>
- nik ezin neike ukatu,<br/>
- lanian saiatzen naiz baino<br/>
- lorerik ezin topatu.<br/><br/>
- Buru gainetik ez dit aldetzen<br/>
- hartuta dedan ustia,<br/>
- udaberrian aztertuko det<br/>
- zelai eskina guztia,<br/>
- lorerik ezin topatu eta<br/>
- malkotan nago bustia,<br/>
- nolan arraio egin nezake<br/>
- nik negurako eztia?
+ Lagun zaharrak bildu dira gaur<br/>
+ plazara bertso kantari,<br/>
+ gazte denborak gogoan hartuz<br/>
+ ibili ginen dantzari,<br/>
+ urteak joan dira eta orain<br/>
+ bakoitza bere gidari,<br/>
+ baina plazak deitzen gaitu gaur<br/>
+ elkarren lagun zaindari.<br/><br/>
+ Ilunabarra heldu denean<br/>
+ amaitu dugu kantua,<br/>
+ bihar goizean lanera goaz<br/>
+ bakoitzak bere kontua,<br/>
+ baina gaur dena gogoan dugu<br/>
+ anai artean tratua,<br/>
+ laster elkartuko gara berriz<br/>
+ gure bihotza batua!
 </div>
 </body></html>
 """
@@ -88,11 +89,11 @@ _ARMIARMA_HTML = """
 
 
 def test_count_syllables_zortziko_handia():
-    """Syllable counting with diphthongs and synalepha on real verses."""
-    assert count_syllables("Ni burrundaka mendirik mendi") == 10
-    assert count_syllables("hor egiten naiz saiatu,") == 8
-    assert count_syllables("lorerik ezin topatu.") == 8
-    assert count_syllables("zelai eskina guztia,") == 8  # diphthong ai + synalepha
+    """Syllable counting with diphthongs and synalepha on the synthetic fixture."""
+    assert count_syllables("Lagun zaharrak bildu dira gaur") == 10
+    assert count_syllables("plazara bertso kantari,") == 8
+    assert count_syllables("elkarren lagun zaindari.") == 8
+    assert count_syllables("anai artean tratua,") == 8  # diphthong ai: no synalepha after it
 
 
 def test_rhyme_valida_potto_y_rima_pobre():
@@ -118,12 +119,12 @@ def test_rhyme_valida_potto_y_rima_pobre():
 
 def test_parse_bdb_html_extrae_versos_no_metadatos():
     """Regression: BDB extracts author, meter, and verses after <hr/>, never metadata."""
-    rec = parse_bdb_html(_BDB_HTML, "https://bdb.bertsozale.eus/web/bertso/view/g4i2g")
+    rec = parse_bdb_html(_BDB_HTML, "https://bdb.bertsozale.eus/web/bertso/view/adibidea")
     assert rec is not None
-    assert "Mañukorta" in rec["egilea"]
+    assert "Txoriñoa" in rec["egilea"]
     assert "Zortziko handia" in rec["neurria"]
-    assert rec["gaia"] == "Lorerik bilatu ezin duen erlea zara zu."
-    assert rec["doinua"] == "Zeru altuan zegoen Jaunak"
+    assert rec["gaia"] == "Aspaldiko lagunak plazan elkartu zarete."
+    assert rec["doinua"] == "Adibide doinua"
     assert rec["lana"] == "Bakarka gaia-emanda"
     assert "Neurria:" not in rec["testua"]
     assert "Kokapena:" not in rec["testua"]
@@ -131,7 +132,7 @@ def test_parse_bdb_html_extrae_versos_no_metadatos():
     assert len(stanzas) == 2
     assert len(stanzas[0]) == 8 and len(stanzas[1]) == 8
     ev0 = evaluate_stanza(stanzas[0])
-    assert ev0["rhyme_words"] == ["saiatu", "nekatu", "ukatu", "topatu"]
+    assert ev0["rhyme_words"] == ["kantari", "dantzari", "gidari", "zaindari"]
     assert ev0["has_potto"] is False and ev0["has_poor_rhyme"] is False
     classify_bdb_quality(rec)
     assert rec["quality_tier"] == "2"
@@ -176,19 +177,19 @@ def test_pack_bertsos_filtra_corruptos_y_duplicados(tmp_path):
     content = out_bin.read_bytes().decode("utf-8")
     assert "[NEURRIA: Zortziko handia" in content
     assert "[LERROAK: 8]" in content
-    assert "[OINAK: saiatu, nekatu, ukatu, topatu]" in content
-    assert "[BERTSOA]\nNi burrundaka" in content
+    assert "[OINAK: kantari, dantzari, gidari, zaindari]" in content
+    assert "[BERTSOA]\nLagun zaharrak" in content
 
 
 _ZH = [  # canonical zortziko handia (10/8 x4)
-    "Ni burrundaka mendirik mendi",
-    "hor egiten naiz saiatu,",
-    "hega txikikin nere hegara",
-    "egun guztian nekatu,",
-    "baina hala ta ere nere burua",
-    "nik ezin neike ukatu,",
-    "lanian saiatzen naiz baino",
-    "lorerik ezin topatu.",
+    "Lagun zaharrak bildu dira gaur",
+    "plazara bertso kantari,",
+    "gazte denborak gogoan hartuz",
+    "ibili ginen dantzari,",
+    "urteak joan dira eta orain",
+    "bakoitza bere gidari,",
+    "baina plazak deitzen gaitu gaur",
+    "elkarren lagun zaindari.",
 ]
 _ZH_NEURRIA = "Zortziko handia (hg) / Lau puntuko handia (ip)"
 
@@ -264,11 +265,11 @@ def test_pack_recupera_verso_en_falso_txanda(tmp_path):
 
 def test_pack_elimina_nota_parentetica(tmp_path):
     """A parenthetical stage note inside an otherwise perfect stanza is dropped (9 -> 8 lines)."""
-    testua = "\n".join(_ZH[:4] + ["(O. Iguarani buruz)"] + _ZH[4:])
+    testua = "\n".join(_ZH[:4] + ["(Adibide bati buruz)"] + _ZH[4:])
     stats, recs, content = _pack_one(tmp_path, testua)
     assert stats["packed"] == 1
     assert recs[0]["meter_key"] == "zortziko_handia" and recs[0]["num_lines"] == 8
-    assert "Iguarani" not in content.decode("utf-8")
+    assert "Adibide bati" not in content.decode("utf-8")
     assert "[LERROAK: 8]" in content.decode("utf-8")
 
 
@@ -302,25 +303,25 @@ def test_bdb_anota_turnos_ofizioka():
     """In multi-bertsolari sessions (ofizioka), detects and tags [TXANDA: X]."""
     html = """
     <html><body><div id="transkripzioa">
-     <h4>1986-03-09 [Bertsoa] / Gregorio Larrañaga, Sebastian Lizaso</h4>
+     <h4>2000-01-01 [Bertsoa] / Ane Adibide, Jon Probatzaile</h4>
      <p><span class="emaitza_sekzioa">Neurria:</span> Zortziko handia<br/></p>
      <hr/>
-     Lizaso<br/>
-     Biok lagunak bainan ezberdin<br/>
-     tratatu izan gaituzte,<br/>
-     erretiroa gogokoa dut<br/>
-     ezetzik inork ez uste,<br/>
-     Mañukorta<br/>
-     Hau lanera ni jubilauta<br/>
-     hortan ba degu aldia,<br/>
-     hala ere maite gaur bezelako<br/>
-     eguzkidun egualdia.
+     Probatzaile<br/>
+     Lagun zaharrak bildu dira gaur<br/>
+     plazara bertso kantari,<br/>
+     gazte denborak gogoan hartuz<br/>
+     ibili ginen dantzari,<br/>
+     Txoriñoa<br/>
+     urteak joan dira eta orain<br/>
+     bakoitza bere gidari,<br/>
+     baina plazak deitzen gaitu gaur<br/>
+     elkarren lagun zaindari.
     </div></body></html>
     """
     rec = parse_bdb_html(html, "https://bdb/ofizio")
     assert rec is not None
-    assert "[TXANDA: Lizaso]" in rec["testua"]
-    assert "[TXANDA: Mañukorta]" in rec["testua"]
+    assert "[TXANDA: Probatzaile]" in rec["testua"]
+    assert "[TXANDA: Txoriñoa]" in rec["testua"]
 
 
 def test_reward_y_decodificacion_guiada_o1():
@@ -334,14 +335,14 @@ def test_reward_y_decodificacion_guiada_o1():
     from src.model import ModelConfig, build_model
 
     good_stanza = "\n".join([
-        "Ni burrundaka mendirik mendi",
-        "hor egiten naiz saiatu,",
-        "hega txikikin nere hegara",
-        "egun guztian nekatu,",
-        "baina hala ta ere nere burua",
-        "nik ezin neike ukatu,",
-        "lanian saiatzen naiz baino",
-        "lorerik ezin topatu.",
+        "Lagun zaharrak bildu dira gaur",
+        "plazara bertso kantari,",
+        "gazte denborak gogoan hartuz",
+        "ibili ginen dantzari,",
+        "urteak joan dira eta orain",
+        "bakoitza bere gidari,",
+        "baina plazak deitzen gaitu gaur",
+        "elkarren lagun zaindari.",
     ])
     bad_stanza = "\n".join(["a", "saiatu", "b", "saiatu", "c", "saiatu", "d", "saiatu"])
     r_good = compute_bertso_reward(good_stanza, meter="zortziko_handia")
@@ -388,10 +389,10 @@ def test_calibrated_verifier_optional_synalepha_pairs_and_prose_negative_control
 
     # Meter inference distinguishes zortziko_handia vs kopla_txikia vs prose
     zh = [
-        "Ni burrundaka mendirik mendi", "hor egiten naiz saiatu,",
-        "hega txikikin nere hegara", "egun guztian nekatu,",
-        "baina hala ta ere nere burua", "nik ezin neike ukatu,",
-        "lanian saiatzen naiz baino", "lorerik ezin topatu.",
+        "Lagun zaharrak bildu dira gaur", "plazara bertso kantari,",
+        "gazte denborak gogoan hartuz", "ibili ginen dantzari,",
+        "urteak joan dira eta orain", "bakoitza bere gidari,",
+        "baina plazak deitzen gaitu gaur", "elkarren lagun zaindari.",
     ]
     assert infer_meter(zh) == "zortziko_handia"
     prose_8 = [
@@ -437,12 +438,12 @@ def test_hamabiko_meters_normalize_and_infer():
     assert METER_PATTERNS["hamalauko_berdina"] == [8] * 14
 
     stanza_12 = [
-        "Ni burrundaka mendirik mendi", "hor egiten naiz saiatu,",
-        "hega txikikin nere hegara", "egun guztian nekatu,",
-        "baina hala ta ere nere burua", "nik ezin neike ukatu,",
-        "lanian saiatzen naiz baino", "lorerik ezin topatu,",
-        "udaberrian aztertuko det", "zelai eskina guztia,",
-        "malkotan nago ezin topatu", "nik negurako eztia.",
+        "Lagun zaharrak bildu dira gaur", "plazara bertso kantari,",
+        "gazte denborak gogoan hartuz", "ibili ginen dantzari,",
+        "urteak joan dira eta orain", "bakoitza bere gidari,",
+        "baina plazak deitzen gaitu gaur", "elkarren lagun zaindari,",
+        "bihar goizean lanera goaz", "bakoitzak bere kontua,",
+        "baina gaur dena gogoan dugu", "gure bihotza batua.",
     ]
     assert infer_meter(stanza_12) == "hamabiko_handia"
 
@@ -455,31 +456,31 @@ def test_bdb_speaker_prefixes_colon_initials_and_bis():
      <p><span class="emaitza_sekzioa">Neurria:</span> Zortziko handia<br/></p>
      <hr/>
      A. Arzallus<br/><br/>
-     Ni burrundaka mendirik mendi<br/>
-     hor egiten naiz saiatu (bis)<br/>
-     hega txikikin nere hegara<br/>
-     egun guztian nekatu,<br/>
-     baina hala ta ere nere burua<br/>
-     nik ezin neike ukatu,<br/>
-     lanian saiatzen naiz baino<br/>
-     lorerik ezin topatu.<br/><br/>
-     Egaña: Ni burrundaka mendirik mendi<br/>
-     hor egiten naiz saiatu,<br/>
-     hega txikikin nere hegara<br/>
-     egun guztian nekatu,<br/>
-     baina hala ta ere nere burua<br/>
-     nik ezin neike ukatu,<br/>
-     lanian saiatzen naiz baino<br/>
-     lorerik ezin topatu.<br/><br/>
+     Lagun zaharrak bildu dira gaur<br/>
+     plazara bertso kantari (bis)<br/>
+     gazte denborak gogoan hartuz<br/>
+     ibili ginen dantzari,<br/>
+     urteak joan dira eta orain<br/>
+     bakoitza bere gidari,<br/>
+     baina plazak deitzen gaitu gaur<br/>
+     elkarren lagun zaindari.<br/><br/>
+     Egaña: Lagun zaharrak bildu dira gaur<br/>
+     plazara bertso kantari,<br/>
+     gazte denborak gogoan hartuz<br/>
+     ibili ginen dantzari,<br/>
+     urteak joan dira eta orain<br/>
+     bakoitza bere gidari,<br/>
+     baina plazak deitzen gaitu gaur<br/>
+     elkarren lagun zaindari.<br/><br/>
      I. Zelaia:<br/>
-     Ni burrundaka mendirik mendi<br/>
-     hor egiten naiz saiatu,<br/>
-     hega txikikin nere hegara<br/>
-     egun guztian nekatu,<br/>
-     baina hala ta ere nere burua<br/>
-     nik ezin neike ukatu,<br/>
-     lanian saiatzen naiz baino<br/>
-     lorerik ezin topatu.
+     Lagun zaharrak bildu dira gaur<br/>
+     plazara bertso kantari,<br/>
+     gazte denborak gogoan hartuz<br/>
+     ibili ginen dantzari,<br/>
+     urteak joan dira eta orain<br/>
+     bakoitza bere gidari,<br/>
+     baina plazak deitzen gaitu gaur<br/>
+     elkarren lagun zaindari.
     </div></body></html>
     """
     rec = parse_bdb_html(html, "https://bdb/speakers")
@@ -490,8 +491,8 @@ def test_bdb_speaker_prefixes_colon_initials_and_bis():
     assert stanzas[0][0] == "[TXANDA: A. Arzallus]" and len(stanzas[0]) == 9
     assert stanzas[1][0] == "[TXANDA: Egaña]" and len(stanzas[1]) == 9
     assert stanzas[2][0] == "[TXANDA: I. Zelaia]" and len(stanzas[2]) == 9
-    # Verse line 2 ends with 'saiatu', not '(bis)'
-    assert stanzas[0][2] == "hor egiten naiz saiatu"
+    # Verse line 2 ends with 'kantari', not '(bis)'
+    assert stanzas[0][2] == "plazara bertso kantari"
 
 
 def test_lerroak_header_and_diversity_metrics():
@@ -624,10 +625,10 @@ def test_eval_hf_bpb_and_bertso_offline(tmp_path):
 
         def generate(self, input_ids, **kwargs):
             stanza = (
-                "Ni burrundaka mendirik mendi\n"
-                "hor egiten naiz saiatu,\n"
-                "hega txikikin nere hegara\n"
-                "egun guztian nekatu.\n"
+                "Lagun zaharrak bildu dira gaur\n"
+                "plazara bertso kantari,\n"
+                "gazte denborak gogoan hartuz\n"
+                "ibili ginen dantzari.\n"
             ).encode("utf-8")
             tail = torch.tensor([list(stanza)], dtype=torch.long, device=input_ids.device)
             return torch.cat([input_ids, tail], dim=1)
@@ -702,10 +703,10 @@ def test_strict_valid_bertso_and_all_rhyme_metric():
 
     # 3 of 4 rhyme lines match (-ra) and 1 does not (-rik) -> valid (relaxed), NOT strict
     partial_rhyme = "\n".join([
-        "Ni burrundaka mendirik mendi", "hor egiten naiz lanera,",
-        "hega txikikin nere hegara", "horrenbeste arrazoirik,",
-        "baina hala ta ere nere burua", "orain beterik bezela,",
-        "lanian saiatzen naiz baino", "etorri gure herrira.",
+        "Lagun zaharrak bildu dira gaur", "plazara goaz lanera,",
+        "gazte denborak gogoan hartuz", "horrenbeste arrazoirik,",
+        "urteak joan dira eta orain", "orain beterik bezela,",
+        "baina plazak deitzen gaitu gaur", "etorri gure herrira.",
     ])
     r_part = compute_bertso_reward(partial_rhyme, meter="zortziko_handia")
     assert r_part["valid_rhyme"] is True
@@ -719,9 +720,9 @@ def test_strict_valid_bertso_and_all_rhyme_metric():
     assert r_zh["is_valid_bertso"] is True
     assert r_zh["is_strict_valid_bertso"] is False
 
-    # All 4 rhyme lines match (-atu) and all 8 lines exact -> both valid and strict valid
+    # All 4 rhyme lines match (-ari) and all 8 lines exact -> both valid and strict valid
     strict_zh = list(_ZH)
-    strict_zh[6] = "lanian saiatzen naiz ni baino"  # 10 syllables exact
+    strict_zh[6] = "baina plazak deitzen gaitu berriz"  # 10 syllables exact
     r_full = compute_bertso_reward("\n".join(strict_zh), meter="zortziko_handia")
     assert r_full["exact_syllables"] == 8
     assert r_full["all_rhyme"] is True

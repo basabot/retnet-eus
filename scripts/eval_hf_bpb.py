@@ -48,16 +48,16 @@ from src.evalstrat import StratifiedDevEvaluator  # noqa: E402
 
 _FEW_SHOT_EXAMPLE = (
     "Adibidea (Zortziko handia, 8 lerro, 10/8 silaba, lerro bikoitietan errima, pottorik gabe):\n"
-    "Gaia: Lorerik bilatu ezin duen erlea zara zu.\n"
+    "Gaia: Aspaldiko lagunak plazan elkartu zarete.\n"
     "Bertsoa:\n"
-    "Ni burrundaka mendirik mendi\n"
-    "hor egiten naiz saiatu,\n"
-    "hega txikikin nere hegara\n"
-    "egun guztian nekatu,\n"
-    "baina hala ta ere nere burua\n"
-    "nik ezin neike ukatu,\n"
-    "lanian saiatzen naiz baino\n"
-    "lorerik ezin topatu.\n"
+    "Lagun zaharrak bildu dira gaur\n"
+    "plazara bertso kantari,\n"
+    "gazte denborak gogoan hartuz\n"
+    "ibili ginen dantzari,\n"
+    "urteak joan dira eta orain\n"
+    "bakoitza bere gidari,\n"
+    "baina plazak deitzen gaitu berriz\n"
+    "elkarren lagun zaindari.\n"
 )
 
 
