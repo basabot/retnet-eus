@@ -172,6 +172,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
     --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
     --dev-manifest-path data/corpus/latxa_open/manifest_dev.jsonl \
     --split-stats-path data/corpus/latxa_open/split_stats.json \
+    --optimizer muon --scheduler wsd \
     --max-steps 30000 --warmup-steps 1000 --batch-size 16 --grad-accum 1 \
     --gradient-checkpointing --checkpoint-dir data/hpc_85m_bpe
 

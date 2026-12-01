@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Training CLI for the BPE Transformer baseline (~84.95M non-embedding params).
 
-Shares optimizer (AdamW decay/no-decay), scheduler (CosineWithWarmup),
-fp32 master weights + bf16 autocast, checkpointing/resume, and stratified
-``bits/byte`` evaluation on ``data/corpus/split/corpus_dev.bin``.
+Shares the byte-level model's optimizer and scheduler builders
+(:func:`src.train.build_optimizer` / :func:`src.train.build_scheduler`:
+``--optimizer adamw|muon``, ``--scheduler cosine|wsd``), fp32 master weights +
+bf16 autocast, checkpointing/resume, and stratified ``bits/byte`` evaluation on
+``data/corpus/split/corpus_dev.bin``. For a matched comparison pass the same
+``--optimizer`` / ``--scheduler`` as the byte-level run (``run_hpc_85m.sh``
+does); the CLI defaults stay ``adamw`` + ``cosine``.
 
 Usage (HPC, ~85M non-embedding):
     .venv/bin/python scripts/train_bpe_baseline.py --max-steps 50000 \
@@ -41,12 +45,12 @@ from src.bpe_baseline import (  # noqa: E402
 )
 from src.model import count_parameters  # noqa: E402
 from src.train import (  # noqa: E402
-    CosineWithWarmup,
     _amp_ctx,
+    build_optimizer,
+    build_scheduler,
     check_finite_step,
     load_checkpoint,
     save_checkpoint,
-    split_params_by_decay,
 )
 
 log = logging.getLogger(__name__)
@@ -75,7 +79,11 @@ class BPETrainingConfig:
     grad_accum: int = 1
     num_workers: int = 0
     pin_memory: bool = True
-    # optimizer
+    # optimizer / scheduler (same fields src.train.build_optimizer /
+    # build_scheduler read from TrainingConfig)
+    optimizer: str = "adamw"        # "adamw" | "muon"
+    scheduler: str = "cosine"       # "cosine" | "wsd"
+    decay_steps: int | None = None  # WSD only (None = 10% of max_steps)
     peak_lr: float = 3e-4
     warmup_steps: int = 2000
     max_steps: int = 100_000
@@ -122,11 +130,12 @@ def train_bpe(cfg: BPETrainingConfig) -> dict:
     if cfg.gradient_checkpointing:
         model.gradient_checkpointing = True
 
-    groups = split_params_by_decay(model, cfg.weight_decay)
-    optimizer = torch.optim.AdamW(
-        groups, lr=cfg.peak_lr, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps)
-    scheduler = CosineWithWarmup(
-        optimizer, cfg.peak_lr, cfg.warmup_steps, cfg.max_steps, cfg.floor_lr)
+    # Same builders as the byte-level model (duck-typed on the config fields),
+    # so "matched" also covers the optimization recipe. With Muon the tied
+    # tok_emb/head matrix stays on AdamW (I/O rule in build_muon_optimizer).
+    optimizer = build_optimizer(model, cfg)
+    scheduler = build_scheduler(optimizer, cfg)
+    log.info("BPE optimizer=%s scheduler=%s", cfg.optimizer, cfg.scheduler)
 
     global_step = 0
     samples_seen = 0
@@ -271,6 +280,10 @@ def parse_args(argv: list[str] | None = None) -> BPETrainingConfig:
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--no-pin-memory", action="store_true")
+    p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    p.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
+    p.add_argument("--decay-steps", type=int, default=None,
+                   help="WSD only: final decay steps (default 10%% of max-steps)")
     p.add_argument("--peak-lr", type=float, default=3e-4)
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--max-steps", type=int, default=100_000)
@@ -297,6 +310,8 @@ def parse_args(argv: list[str] | None = None) -> BPETrainingConfig:
         eval_windows_per_estratum=a.eval_windows_per_estratum,
         batch_size=a.batch_size, grad_accum=a.grad_accum,
         num_workers=a.num_workers, pin_memory=not a.no_pin_memory,
+        optimizer=a.optimizer, scheduler=a.scheduler,
+        decay_steps=a.decay_steps,
         peak_lr=a.peak_lr, warmup_steps=a.warmup_steps, max_steps=a.max_steps,
         weight_decay=a.weight_decay, floor_lr=a.floor_lr,
         grad_clip=a.grad_clip, log_every=a.log_every, eval_every=a.eval_every,

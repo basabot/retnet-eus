@@ -213,8 +213,9 @@ stage_bpe() {
       resume_flags=(--resume-from "$last_ckpt")
     fi
   fi
-  echo "=== [5/7 BPE] Training matched 85M BPE baseline ($BPE_STEPS steps) ==="
+  echo "=== [5/7 BPE] Training matched 85M BPE baseline ($OPTIMIZER + $SCHEDULER, $BPE_STEPS steps) ==="
   "$PY" scripts/train_bpe_baseline.py \
+    --optimizer "$OPTIMIZER" --scheduler "$SCHEDULER" \
     --corpus-path "$CORPUS_DIR/corpus_train.bin" \
     --tokenizer-path "$TOKENIZER_PATH" \
     --dev-corpus-path "$CORPUS_DIR/corpus_dev.bin" \

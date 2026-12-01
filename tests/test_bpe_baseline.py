@@ -184,3 +184,39 @@ def test_bpe_train_aborts_on_non_finite_loss(tmp_path, monkeypatch):
     with pytest.raises(FloatingPointError, match="step 1"):
         tb.train_bpe(cfg)
     assert not list(Path(cfg.checkpoint_dir).glob("*.pt"))
+
+
+def test_bpe_cli_exposes_optimizer_and_scheduler_parity_flags():
+    """The baseline must be trainable with the same recipe as the byte model."""
+    from scripts.train_bpe_baseline import parse_args
+
+    d = parse_args([])
+    assert (d.optimizer, d.scheduler, d.decay_steps) == ("adamw", "cosine", None)
+    c = parse_args(["--optimizer", "muon", "--scheduler", "wsd",
+                    "--decay-steps", "5"])
+    assert (c.optimizer, c.scheduler, c.decay_steps) == ("muon", "wsd", 5)
+
+
+def test_bpe_trains_with_muon_wsd_and_keeps_tied_embedding_on_adamw(tmp_path):
+    """Muon + WSD on the BPE Transformer: hidden 2D matrices on Muon, the tied
+    token embedding / head on AdamW, WSD state in the checkpoint."""
+    import scripts.train_bpe_baseline as tb
+
+    cfg = _tiny_bpe_train_cfg(tmp_path, optimizer="muon", scheduler="wsd",
+                              decay_steps=1, max_steps=4, checkpoint_every=4)
+    summary = tb.train_bpe(cfg)
+    assert summary["steps"] == 4 and math.isfinite(summary["final_bpb"])
+
+    ck = torch.load(Path(cfg.checkpoint_dir) / "final.pt", map_location="cpu",
+                    weights_only=False)
+    assert ck["scheduler"]["decay_steps"] == 1          # WSD state
+    groups = ck["optimizer"]["param_groups"]
+    assert any(g.get("use_muon") for g in groups)
+    assert any(g.get("use_muon") is False for g in groups)
+
+    from src.optim import build_muon_optimizer
+    model = build_bpe_model(cfg.model_config())
+    opt = build_muon_optimizer(model)
+    muon_ids = {id(p) for g in opt.param_groups if g["use_muon"] for p in g["params"]}
+    assert id(model.tok_emb.weight) not in muon_ids
+    assert id(model.blocks[0].attn.q_proj.weight) in muon_ids
