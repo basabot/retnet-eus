@@ -1,7 +1,7 @@
 """Line-level guided decoding via O(1) state cloning and calibrated RLVR reward.
 
 Combines three properties of RETNET-EUS:
-  1. Compact O(1) recurrent state (~3.1 MB at 85M, independent of length):
+  1. Compact O(1) recurrent state (~2.4 MB at 85M, independent of length):
      cloning state at each ``\\n`` enables fast line-by-line search with early
      abandon when partial syllable counts exceed the meter target.
   2. Aligned Chain-of-Rhyme ``[OINAK]`` planning: when ``oinak`` are not

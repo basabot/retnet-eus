@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bertso generation CLI with per-line O(1) guided decoding.
 
-Clones the RetNet recurrent state (~3.1 MB at 85M) at each newline, samples
+Clones the RetNet recurrent state (~2.4 MB at 85M) at each newline, samples
 ``--candidates`` verse candidates per line, and selects the best combining
 model fluency + exact syllable count + phonetic rhyme + zero potto.
 
