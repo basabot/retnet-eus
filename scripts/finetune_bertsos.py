@@ -166,6 +166,63 @@ def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
     return x, y
 
 
+def sft_truncation_stats(units: list[bytes], seq_len: int) -> dict:
+    """Measure what :func:`make_sft_batch` discards at ``seq_len``.
+
+    ``make_sft_batch`` keeps ``unit[:seq_len + 1]``; anything beyond is never
+    supervised (verse lines and the closing ``<|endoftext|>``). A body line
+    counts as kept only if it lies completely inside that window.
+    """
+    keep = seq_len + 1
+    stats = {"units": len(units), "truncated_units": 0, "body_lines": 0,
+             "body_lines_lost": 0, "units_without_body": 0, "max_unit_bytes": 0}
+    marker = b"[BERTSOA]\n"
+    for unit in units:
+        stats["max_unit_bytes"] = max(stats["max_unit_bytes"], len(unit))
+        if len(unit) > keep:
+            stats["truncated_units"] += 1
+        start = unit.find(marker)
+        if start == -1:
+            continue
+        pos = start + len(marker)
+        end = unit.find(b"<|endoftext|>", pos)
+        if end == -1:
+            end = len(unit)
+        total = kept = 0
+        while pos < end:
+            nl = unit.find(b"\n", pos, end)
+            line_end = end if nl == -1 else nl + 1      # exclusive
+            if line_end - pos > 1 or nl == -1:           # skip blank lines
+                total += 1
+                if line_end <= keep:
+                    kept += 1
+            pos = line_end
+        stats["body_lines"] += total
+        stats["body_lines_lost"] += total - kept
+        if total and not kept:
+            stats["units_without_body"] += 1
+    return stats
+
+
+def _log_sft_truncation(units: list[bytes], seq_len: int, split: str) -> dict:
+    """Log :func:`sft_truncation_stats`; WARNING whenever anything is cut."""
+    st = sft_truncation_stats(units, seq_len)
+    if st["truncated_units"]:
+        log.warning(
+            "SFT seq_len=%d truncates %d/%d %s units (%.1f%%): %d/%d body lines "
+            "(%.1f%%) are never supervised, %d units keep no body line "
+            "(max unit = %d bytes); raise --seq-len to cover the packed units",
+            seq_len, st["truncated_units"], st["units"], split,
+            100.0 * st["truncated_units"] / max(1, st["units"]),
+            st["body_lines_lost"], st["body_lines"],
+            100.0 * st["body_lines_lost"] / max(1, st["body_lines"]),
+            st["units_without_body"], st["max_unit_bytes"])
+    else:
+        log.info("SFT seq_len=%d covers all %d %s units (max unit = %d bytes)",
+                 seq_len, st["units"], split, st["max_unit_bytes"])
+    return st
+
+
 @torch.no_grad()
 def eval_sft(model: RetNetModel, dev_units: list[bytes], seq_len: int,
              batch_size: int, mask_header: bool, dtype: torch.dtype,
@@ -196,6 +253,8 @@ def eval_sft(model: RetNetModel, dev_units: list[bytes], seq_len: int,
 def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
     train_units, dev_units, _ = load_bertso_units(args.bertsos_bin, args.bertsos_manifest)
     rng = random.Random(args.seed)
+    _log_sft_truncation(train_units, args.seq_len, "train")
+    _log_sft_truncation(dev_units, args.seq_len, "dev")
 
     if args.optimizer == "muon":
         opt = build_muon_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
@@ -575,7 +634,10 @@ def main() -> None:
     ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--dtype", type=_parse_dtype, default=torch.bfloat16)
     # training
-    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--seq-len", type=int, default=1536,
+                    help="bytes kept per packed unit (unit[:seq_len+1]); the "
+                         "current pack has header p50=388 B, unit p99=1073 B: "
+                         "512 drops 44.7%% of verse lines, 1536 drops 0.2%%")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--max-steps", type=int, default=200)
     ap.add_argument("--warmup-steps", type=int, default=20)

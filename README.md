@@ -179,7 +179,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 .venv/bin/python scripts/pack_bertsos.py
 .venv/bin/python scripts/finetune_bertsos.py --mode sft \
     --base-checkpoint data/hpc_85m_gated/base/final.pt --retention-mode gated \
-    --optimizer muon --scheduler wsd --seq-len 512 --chunk-size 256 \
+    --optimizer muon --scheduler wsd --seq-len 1536 --chunk-size 256 \
     --batch-size 16 --max-steps 4000 --warmup-steps 150 --lr 2e-4 \
     --oinak-dropout 0.2 --out-dir data/hpc_85m_gated/bertso
 

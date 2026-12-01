@@ -991,3 +991,58 @@ def test_sft_last_checkpoint_is_saved_before_final_eval(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="sft dev eval exploded"):
         fb.run_sft(args, _tiny_sft_model(), torch.device("cpu"))
     assert (Path(args.out_dir) / "bertso_sft.pt").exists()
+
+
+# ------------------------------------------------------------------ SFT truncation visibility
+def test_sft_truncation_stats_counts_lost_lines_and_bodies():
+    """make_sft_batch keeps unit[:seq_len+1]; the stats must expose what is cut."""
+    from scripts.finetune_bertsos import sft_truncation_stats
+
+    def unit(n_lines: int, header: bytes = b"") -> bytes:
+        return header + b"[BERTSOA]\n" + b"aaaa\n" * n_lines + b"<|endoftext|>\n"
+
+    fits = unit(1)                                   # 29 B
+    eos_only = unit(3)                               # 39 B: 3 lines end at byte 25
+    two_lost = unit(5)                               # 49 B: lines 4-5 cut
+    no_body = unit(2, header=b"[GAIA: " + b"x" * 40 + b"]\n")   # body starts at 59
+    st = sft_truncation_stats([fits, eos_only, two_lost, no_body], seq_len=28)
+    assert st["units"] == 4
+    assert st["truncated_units"] == 3                # all but `fits` exceed 29 B
+    assert st["body_lines"] == 1 + 3 + 5 + 2
+    # kept window = 29 B -> body bytes 10..28 -> 3 complete 5-byte lines
+    assert st["body_lines_lost"] == 0 + 0 + 2 + 2
+    assert st["units_without_body"] == 1
+    assert st["max_unit_bytes"] == len(no_body)
+
+    st_ok = sft_truncation_stats([fits, eos_only, two_lost, no_body], seq_len=128)
+    assert st_ok["truncated_units"] == 0
+    assert st_ok["body_lines_lost"] == 0
+    assert st_ok["units_without_body"] == 0
+
+
+def test_run_sft_warns_when_seq_len_truncates_units(tmp_path, caplog):
+    """The silent-truncation trap (audit A.1) must be logged at WARNING."""
+    import logging
+    import torch
+    from scripts.finetune_bertsos import run_sft
+
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[12] * 40)
+    args = _sft_args(tmp_path, bin_path, man_path, seq_len=128, max_steps=1)
+    with caplog.at_level(logging.INFO, logger="scripts.finetune_bertsos"):
+        run_sft(args, _tiny_sft_model(), torch.device("cpu"))
+    warns = [r for r in caplog.records
+             if r.levelno == logging.WARNING and "truncat" in r.message]
+    assert warns, "truncated SFT units must produce a WARNING"
+    assert "body lines" in warns[0].message
+
+
+def test_run_sft_does_not_warn_when_units_fit(tmp_path, caplog):
+    import logging
+    import torch
+    from scripts.finetune_bertsos import run_sft
+
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[2] * 40)
+    args = _sft_args(tmp_path, bin_path, man_path, seq_len=256, max_steps=1)
+    with caplog.at_level(logging.INFO, logger="scripts.finetune_bertsos"):
+        run_sft(args, _tiny_sft_model(), torch.device("cpu"))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

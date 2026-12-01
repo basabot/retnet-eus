@@ -20,6 +20,7 @@
 # Key environment overrides (defaults tuned for 1× H100 80 GB SXM):
 #   CORPUS_DIR=data/corpus/latxa_open   RETENTION_MODE=gated|delta|fixed
 #   MAX_STEPS=37000                     BPE_STEPS=30000    SFT_STEPS=4000
+#   SFT_SEQ_LEN=1536 (bytes per packed bertso unit; 512 truncates 44.7% of verse lines)
 #   BATCH_SIZE=16  GRAD_ACCUM=1         CHUNK_SIZE=256     COMPILE=1  USE_FLA=0
 #   PEAK_TFLOPS=989 (756 for H100 PCIe) AUTO_RESUME=1      HF_MODEL=HiTZ/Latxa-Qwen3.5-2B
 # ==============================================================================
@@ -56,6 +57,10 @@ MAX_STEPS="${MAX_STEPS:-37000}"
 WARMUP_STEPS="${WARMUP_STEPS:-1000}"
 BPE_STEPS="${BPE_STEPS:-30000}"
 SFT_STEPS="${SFT_STEPS:-4000}"
+# Packed bertso units: header p50 = 388 B, unit p50/p99/max = 590/1073/3045 B.
+# 1536 keeps 99.8% of verse lines and the closing <|endoftext|>; finetune_bertsos.py
+# logs a WARNING with the exact loss whenever a unit is truncated.
+SFT_SEQ_LEN="${SFT_SEQ_LEN:-1536}"
 BATCH_SIZE="${BATCH_SIZE:-16}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 CHUNK_SIZE="${CHUNK_SIZE:-256}"
@@ -233,7 +238,7 @@ stage_sft() {
   "$PY" scripts/finetune_bertsos.py --mode sft \
     --base-checkpoint "$BASE_CKPT_DIR/final.pt" \
     --retention-mode "$RETENTION_MODE" --optimizer "$OPTIMIZER" --scheduler "$SCHEDULER" \
-    --seq-len 512 --chunk-size "$CHUNK_SIZE" --batch-size 16 \
+    --seq-len "$SFT_SEQ_LEN" --chunk-size "$CHUNK_SIZE" --batch-size 16 \
     --max-steps "$SFT_STEPS" --warmup-steps 150 --lr 2e-4 \
     --oinak-dropout 0.2 --log-every 100 --eval-every 500 \
     --out-dir "$BERTSO_CKPT_DIR"
