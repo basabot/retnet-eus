@@ -544,3 +544,45 @@ def test_final_checkpoint_is_saved_before_final_eval(tmp_path):
     final = Path(cfg.checkpoint_dir) / "final.pt"
     assert final.exists()
     assert load_checkpoint(final)["step"] == 3
+
+
+# ------------------------------------------------------------------ overfit smoke gate
+def test_overfit_smoke_cli_covers_production_graph_flags():
+    """The smoke gate must be able to exercise the graph the long run uses."""
+    from scripts.overfit_smoke import parse_args
+    cfg, args = parse_args([
+        "--compile", "--use-fla", "--chunk-size", "256",
+        "--gradient-checkpointing", "--retention-mode", "gated",
+        "--optimizer", "muon"])
+    assert cfg.compile_model is True
+    assert cfg.use_fla is True
+    assert cfg.chunk_size == 256
+    assert cfg.gradient_checkpointing is True
+    assert cfg.retention_mode == "gated" and cfg.optimizer == "muon"
+    d, _ = parse_args([])
+    assert (d.compile_model, d.use_fla, d.gradient_checkpointing) == (False, False, False)
+    assert d.chunk_size == 64
+
+
+def test_overfit_smoke_applies_compile_chunk_and_grad_ckpt(tmp_path, monkeypatch):
+    import scripts.overfit_smoke as osm
+
+    seen = {}
+    real_build = osm.build_model
+
+    def _build(model_cfg):
+        m = real_build(model_cfg)
+        seen["model"], seen["model_cfg"] = m, model_cfg
+        return m
+
+    compiled = []
+    monkeypatch.setattr(osm, "build_model", _build)
+    monkeypatch.setattr(osm.torch, "compile",
+                        lambda m: (compiled.append(m), m)[1])
+    cfg = _tiny_cfg(tmp_path, chunk_size=32, compile_model=True,
+                    gradient_checkpointing=True)
+    r = osm.overfit_smoke(cfg, steps=3, lr=3e-3)
+    assert len(r["curva"]) == 3
+    assert compiled == [seen["model"]], "cfg.compile_model must reach torch.compile"
+    assert seen["model"].gradient_checkpointing is True
+    assert seen["model_cfg"].chunk_size == 32 and seen["model_cfg"].use_chunkwise

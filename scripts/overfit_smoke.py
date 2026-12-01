@@ -7,8 +7,13 @@ Especially relevant after changing fp32, gamma, and the input layer
 lr 3e-3; calibrated: tiny memorizes to ~0.002 in 100 steps at 3e-3 — the
 overfit S-curve takes off after ~40 steps).
 
-Usage (HPC, 85M model):
-    .venv/bin/python scripts/overfit_smoke.py --steps 50
+The gate only protects the long run if it exercises the same graph:
+``--chunk-size``, ``--gradient-checkpointing``, ``--compile`` and ``--use-fla``
+mirror ``scripts/train.py`` (``run_hpc_85m.sh --stage smoke`` forwards them).
+
+Usage (HPC, 85M model, same graph as the pretrain stage):
+    .venv/bin/python scripts/overfit_smoke.py --steps 50 --retention-mode gated \\
+        --optimizer muon --chunk-size 256 --gradient-checkpointing --compile
 Usage (local, tiny):
     .venv/bin/python scripts/overfit_smoke.py --hidden-dim 64 --num-layers 1 \\
         --num-heads 4 --ffn-dim 128 --seq-len 128 --batch-size 2 --cpu
@@ -36,6 +41,10 @@ def overfit_smoke(cfg: TrainingConfig, steps: int = 50,
     device = torch.device("cpu") if cfg.cpu else (
         torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
     model = build_model(cfg.model_config()).to(device)   # fp32 master
+    if cfg.gradient_checkpointing:
+        model.gradient_checkpointing = True
+    if cfg.compile_model:
+        model = torch.compile(model)
     dl = get_dataloader(cfg.corpus_path, cfg.seq_len, cfg.batch_size,
                         split="train", seed=cfg.seed, num_workers=0)
     x, y = next(iter(dl))
@@ -59,7 +68,8 @@ def overfit_smoke(cfg: TrainingConfig, steps: int = 50,
             "input_layer": cfg.input_layer}
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None
+               ) -> tuple[TrainingConfig, argparse.Namespace]:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--steps", type=int, default=50)
     ap.add_argument("--ratio", type=float, default=0.1)
@@ -78,15 +88,30 @@ def main() -> None:
                     choices=["fixed", "gated", "delta"])
     ap.add_argument("--optimizer", default="adamw",
                     choices=["adamw", "muon"])
+    ap.add_argument("--chunk-size", type=int, default=64,
+                    help="chunkwise retention chunk (use the pretrain value)")
+    ap.add_argument("--gradient-checkpointing", action="store_true")
+    ap.add_argument("--compile", dest="compile_model", action="store_true",
+                    help="compile the model with torch.compile")
+    ap.add_argument("--use-fla", action="store_true",
+                    help="use flash-linear-attention Triton backend if installed")
     ap.add_argument("--cpu", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     cfg = TrainingConfig(
         corpus_path=args.corpus_path, seq_len=args.seq_len,
         batch_size=args.batch_size, hidden_dim=args.hidden_dim,
         num_layers=args.num_layers, num_heads=args.num_heads,
         ffn_dim=args.ffn_dim, input_layer=args.input_layer,
         retention_mode=args.retention_mode, optimizer=args.optimizer,
+        chunk_size=args.chunk_size,
+        gradient_checkpointing=args.gradient_checkpointing,
+        compile_model=args.compile_model, use_fla=args.use_fla,
         cpu=args.cpu, max_seq_len=max(args.seq_len, 256), grad_clip=1.0)
+    return cfg, args
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg, args = parse_args(argv)
     r = overfit_smoke(cfg, steps=args.steps, ratio=args.ratio, lr=args.lr)
     print(f"loss {r['loss_inicial']:.3f} -> {r['loss_final']:.3f} "
           f"(ratio {r['ratio']:.3f}, threshold {args.ratio}) "

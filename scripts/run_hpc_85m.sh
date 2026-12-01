@@ -129,15 +129,20 @@ EOF
 
 stage_smoke() {
   require_corpus
-  echo "=== [1/7 SMOKE] Overfit smoke gate ($RETENTION_MODE, bits & embedding) ==="
+  # Same graph as stage_pretrain: chunk size, gradient checkpointing and the
+  # COMPILE / USE_FLA backends (EXTRA_FLAGS), so a failure in those paths is
+  # caught here and not hours into the long run.
+  echo "=== [1/7 SMOKE] Overfit smoke gate ($RETENTION_MODE, bits & embedding, chunk $CHUNK_SIZE, flags: ${EXTRA_FLAGS[*]:-none}) ==="
   "$PY" scripts/overfit_smoke.py \
     --corpus-path "$CORPUS_DIR/corpus_train.bin" \
     --retention-mode "$RETENTION_MODE" --optimizer "$OPTIMIZER" \
-    --steps 50 --batch-size 4 --seq-len 2048 --input-layer bits
+    --chunk-size "$CHUNK_SIZE" --gradient-checkpointing \
+    --steps 50 --batch-size 4 --seq-len 2048 --input-layer bits "${EXTRA_FLAGS[@]}"
   "$PY" scripts/overfit_smoke.py \
     --corpus-path "$CORPUS_DIR/corpus_train.bin" \
     --retention-mode "$RETENTION_MODE" --optimizer "$OPTIMIZER" \
-    --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding
+    --chunk-size "$CHUNK_SIZE" --gradient-checkpointing \
+    --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding "${EXTRA_FLAGS[@]}"
 }
 
 stage_mfu() {

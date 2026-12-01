@@ -137,11 +137,14 @@ RETENTION_MODE=delta USE_FLA=1 bash scripts/run_hpc_85m.sh --stage all
 Or run each stage explicitly in strict order (every step targets `data/corpus/latxa_open/`, calibrated to ~2.5 epochs / ~9.7 GB seen):
 
 ```bash
-# 1. Overfit smoke gate (both input-layer arms on latxa_open)
+# 1. Overfit smoke gate (both input-layer arms on latxa_open; same graph as step 4:
+#    chunk size, gradient checkpointing, --compile, plus --use-fla if step 4 uses it)
 .venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
-    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048
+    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 \
+    --chunk-size 256 --gradient-checkpointing --compile
 .venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
-    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding
+    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 \
+    --chunk-size 256 --gradient-checkpointing --compile --input-layer embedding
 
 # 2. Chunk-size MFU benchmark on H100 (pick fastest chunk; optionally add --use-fla)
 .venv/bin/python scripts/mfu_probe.py --chunks 64,256,512,1024 --batch-size 16 --seq-len 16384 \
