@@ -43,6 +43,7 @@ from src.model import count_parameters  # noqa: E402
 from src.train import (  # noqa: E402
     CosineWithWarmup,
     _amp_ctx,
+    check_finite_step,
     load_checkpoint,
     save_checkpoint,
     split_params_by_decay,
@@ -190,8 +191,12 @@ def train_bpe(cfg: BPETrainingConfig) -> dict:
             samples_seen += x.shape[0]
             tokens_done += x.shape[0] * cfg.seq_len
 
+        grad_norm = None
         if cfg.grad_clip is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                model.parameters(), cfg.grad_clip))
+        check_finite_step(step_loss / cfg.grad_accum, grad_norm,
+                          step=global_step + 1)
         optimizer.step()
         scheduler.step()
         global_step += 1
@@ -218,11 +223,13 @@ def train_bpe(cfg: BPETrainingConfig) -> dict:
                             samples_seen=samples_seen)
             log.info("BPE checkpoint saved: %s", p)
 
-    ev = evaluator.evaluate(model, device=device, autocast_dtype=ac_dtype)
+    # Persist the trained weights before the final evaluation (see src.train).
     if cfg.checkpoint_every:
-        save_checkpoint(Path(cfg.checkpoint_dir) / "final.pt",
-                        model, optimizer, scheduler, global_step,
+        final_path = Path(cfg.checkpoint_dir) / "final.pt"
+        save_checkpoint(final_path, model, optimizer, scheduler, global_step,
                         samples_seen=samples_seen)
+        log.info("BPE checkpoint saved: %s", final_path)
+    ev = evaluator.evaluate(model, device=device, autocast_dtype=ac_dtype)
     return {
         "final_bpb": ev["bpb_agregado"],
         "final_por_estrato": {e: d["bpb"] for e, d in ev["por_estrato"].items()},

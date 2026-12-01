@@ -909,3 +909,85 @@ def test_rhyme_phonetics_palatalization_classic_orthography_and_glides():
     # Word-final -in/-il without following vowel must NOT collapse (zain != izan, zail != gail? wait: zail != sar)
     assert syllable_rhyme_tail("zain") != syllable_rhyme_tail("izan")
     assert syllable_rhyme_tail("zail") != syllable_rhyme_tail("behar")
+
+
+# ------------------------------------------------------------------ SFT loop fail-safes
+def _synthetic_sft_env(tmp_path: Path, bodies: list[int], header_pad: int = 0):
+    """Write a tiny ``bertsos.bin`` + manifest; ``bodies[i]`` = body lines of unit i."""
+    blob = bytearray()
+    records = []
+    for i, n_lines in enumerate(bodies):
+        header = (f"[NEURRIA: zortziko_handia]\n[GAIA: gai sintetikoa {i}"
+                  f"{'x' * header_pad}]\n[BERTSOA]\n")
+        body = "".join(f"lerro sintetiko bat da hau {j}\n" for j in range(n_lines))
+        unit = (header + body + "<|endoftext|>\n").encode("utf-8")
+        records.append({"id": f"doc{i}", "start_byte": len(blob),
+                        "byte_len": len(unit)})
+        blob.extend(unit)
+    bin_path = tmp_path / "bertsos.bin"
+    bin_path.write_bytes(bytes(blob))
+    man_path = tmp_path / "bertsos_manifest.jsonl"
+    man_path.write_text("".join(json.dumps(r) + "\n" for r in records),
+                        encoding="utf-8")
+    return bin_path, man_path
+
+
+def _sft_args(tmp_path: Path, bin_path: Path, man_path: Path, **over):
+    import argparse
+    import torch
+    base = dict(
+        bertsos_bin=str(bin_path), bertsos_manifest=str(man_path),
+        out_dir=str(tmp_path / "out"), seed=0, optimizer="adamw",
+        scheduler="cosine", weight_decay=0.05, lr=1e-3, warmup_steps=1,
+        max_steps=2, seq_len=128, batch_size=2, mask_header=True,
+        oinak_dropout=0.0, z_loss=0.0, grad_clip=1.0, dtype=torch.float32,
+        log_every=0, eval_every=0)
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def _tiny_sft_model():
+    from src.model import ModelConfig, build_model
+    import torch
+    return build_model(ModelConfig(hidden_dim=32, num_layers=1, num_heads=4,
+                                   ffn_dim=64, max_seq_len=256),
+                       dtype=torch.float32)
+
+
+def test_sft_aborts_on_non_finite_loss_before_saving(tmp_path):
+    """A NaN loss stops SFT before optimizer.step(); no checkpoint is written."""
+    import pytest
+    import torch
+    from scripts.finetune_bertsos import run_sft
+
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[2] * 40)
+    args = _sft_args(tmp_path, bin_path, man_path)
+    model = _tiny_sft_model()
+    with torch.no_grad():
+        model.head.weight.fill_(float("nan"))
+    with pytest.raises(FloatingPointError, match="step 1"):
+        run_sft(args, model, torch.device("cpu"))
+    assert not list(Path(args.out_dir).glob("*.pt"))
+
+
+def test_sft_last_checkpoint_is_saved_before_final_eval(tmp_path, monkeypatch):
+    """A crash in the final SFT evaluation must not lose the fine-tuned weights."""
+    import pytest
+    import torch
+    import scripts.finetune_bertsos as fb
+
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[2] * 40)
+    args = _sft_args(tmp_path, bin_path, man_path)
+    real_eval = fb.eval_sft
+    calls = {"n": 0}
+
+    def _eval(*a, **k):
+        calls["n"] += 1
+        if calls["n"] > 1:           # 1st call = pre-training baseline
+            raise RuntimeError("sft dev eval exploded")
+        return real_eval(*a, **k)
+
+    monkeypatch.setattr(fb, "eval_sft", _eval)
+    with pytest.raises(RuntimeError, match="sft dev eval exploded"):
+        fb.run_sft(args, _tiny_sft_model(), torch.device("cpu"))
+    assert (Path(args.out_dir) / "bertso_sft.pt").exists()

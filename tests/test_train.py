@@ -331,7 +331,10 @@ def test_wsd_scheduler_curva_y_roundtrip():
     assert sched.get_lr(100) == pytest.approx(1e-5, rel=1e-3)
     sched.step()
     sd = sched.state_dict()
-    sched2 = WSDWithWarmup(opt, peak_lr=1.0, warmup_steps=1, max_steps=10)
+    # Resume contract: the checkpoint restores the position; the curve comes
+    # from the (identical) config. See test_wsd_resume_honors_extended_max_steps.
+    sched2 = WSDWithWarmup(opt, peak_lr=3e-4, warmup_steps=10,
+                           max_steps=100, decay_steps=20, floor_lr=1e-5)
     sched2.load_state_dict(sd)
     assert sched2.get_lr() == pytest.approx(sched.get_lr(), rel=1e-6)
 
@@ -419,3 +422,125 @@ def test_ab_input_layer_corpus_dir_and_gated_mode(tmp_path):
     assert len(summary["bits"]["bpb"]) == 1
     assert (out_dir / "bits_seed0.json").exists()
     assert (out_dir / "embedding_seed0.json").exists()
+
+
+# ------------------------------------------------------------------ resume / fail-safe
+def test_wsd_resume_honors_extended_max_steps(caplog):
+    """Resuming with a larger step budget keeps the plateau: the checkpoint
+    contributes only the position, the current config defines the curve."""
+    import logging
+    m = _tiny_model()
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    old = WSDWithWarmup(opt, peak_lr=1e-3, warmup_steps=2, max_steps=100,
+                        decay_steps=10, floor_lr=1e-5)
+    for _ in range(50):
+        old.step()
+    sd = old.state_dict()
+
+    new = WSDWithWarmup(opt, peak_lr=1e-3, warmup_steps=2, max_steps=200,
+                        decay_steps=10, floor_lr=1e-5)
+    with caplog.at_level(logging.WARNING, logger="src.train"):
+        new.load_state_dict(sd)
+    assert new.max_steps == 200
+    assert new.get_lr() == pytest.approx(1e-3, rel=1e-6)       # step 50: plateau
+    assert new.get_lr(120) == pytest.approx(1e-3, rel=1e-6)    # still plateau
+    assert new.get_lr(200) == pytest.approx(1e-5, rel=1e-3)
+    assert opt.param_groups[0]["lr"] == pytest.approx(1e-3, rel=1e-6)
+    assert any("max_steps" in r.message for r in caplog.records), \
+        "a schedule mismatch between checkpoint and config must be logged"
+
+
+def test_cosine_resume_honors_config_and_warns(caplog):
+    import logging
+    m = _tiny_model()
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    old = CosineWithWarmup(opt, 1e-3, 2, 100, floor_lr=1e-5)
+    for _ in range(100):
+        old.step()
+    new = CosineWithWarmup(opt, 1e-3, 2, 200, floor_lr=1e-5)
+    with caplog.at_level(logging.WARNING, logger="src.train"):
+        new.load_state_dict(old.state_dict())
+    assert new.max_steps == 200
+    assert new.get_lr() > 1e-5 * 10, "extended run must not sit at floor_lr"
+    assert any("max_steps" in r.message for r in caplog.records)
+
+
+def test_scheduler_resume_same_config_is_silent_and_exact(caplog):
+    import logging
+    m = _tiny_model()
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    old = WSDWithWarmup(opt, 1e-3, 2, 100, decay_steps=10)
+    for _ in range(95):
+        old.step()
+    new = WSDWithWarmup(opt, 1e-3, 2, 100, decay_steps=10)
+    with caplog.at_level(logging.WARNING, logger="src.train"):
+        new.load_state_dict(old.state_dict())
+    assert new.get_lr() == pytest.approx(old.get_lr(), rel=1e-12)
+    assert not caplog.records
+
+
+def test_wsd_resume_past_old_decay_start_warns_lr_jump(caplog):
+    """Extending from a checkpoint already inside the old decay phase jumps LR
+    back to the plateau; that must be logged, never silent."""
+    import logging
+    m = _tiny_model()
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    old = WSDWithWarmup(opt, 1e-3, 2, 100, decay_steps=10)
+    for _ in range(98):
+        old.step()
+    new = WSDWithWarmup(opt, 1e-3, 2, 200, decay_steps=10)
+    with caplog.at_level(logging.WARNING, logger="src.train"):
+        new.load_state_dict(old.state_dict())
+    assert any("decay" in r.message and "lr" in r.message.lower()
+               for r in caplog.records)
+
+
+def test_train_resume_with_larger_max_steps_keeps_training_lr(tmp_path):
+    """End to end: step_N.pt + larger --max-steps must not run at floor_lr."""
+    cfg = _tiny_cfg(tmp_path, scheduler="wsd", decay_steps=2, max_steps=6,
+                    warmup_steps=1, peak_lr=1e-3, checkpoint_every=4)
+    train(cfg)
+    ck4 = Path(cfg.checkpoint_dir) / "step_4.pt"
+    cfg2 = replace(cfg, resume_from=str(ck4), max_steps=12, checkpoint_every=8)
+    train(cfg2)
+    ck8 = load_checkpoint(Path(cfg.checkpoint_dir) / "step_8.pt")
+    assert ck8["scheduler"]["max_steps"] == 12
+    lr8 = ck8["optimizer"]["param_groups"][0]["lr"]
+    assert lr8 == pytest.approx(1e-3, rel=1e-6), f"expected plateau lr, got {lr8}"
+
+
+def test_check_finite_step_raises_with_context():
+    from src.train import check_finite_step
+    check_finite_step(1.0, 0.5, step=3)
+    check_finite_step(1.0, None, step=3)
+    with pytest.raises(FloatingPointError, match="step 7"):
+        check_finite_step(float("nan"), 0.5, step=7)
+    with pytest.raises(FloatingPointError, match="step 8"):
+        check_finite_step(1.0, float("inf"), step=8)
+
+
+def test_train_aborts_on_non_finite_loss_before_checkpoint(tmp_path):
+    """A NaN loss must stop the run before optimizer.step()/checkpointing."""
+    cfg = _tiny_cfg(tmp_path, max_steps=3, checkpoint_every=1)
+    model = build_model(cfg.model_config())
+    with torch.no_grad():
+        model.head.weight.fill_(float("nan"))
+    with pytest.raises(FloatingPointError, match="step 1"):
+        train(cfg, model=model)
+    assert not list(Path(cfg.checkpoint_dir).glob("*.pt")), \
+        "no checkpoint may be written from a non-finite step"
+
+
+def test_final_checkpoint_is_saved_before_final_eval(tmp_path):
+    """A crash in the final evaluation must not lose the trained weights."""
+    cfg = _tiny_cfg(tmp_path, max_steps=3, checkpoint_every=2)
+
+    class _Boom:
+        def __iter__(self):
+            raise RuntimeError("dev eval exploded")
+
+    with pytest.raises(RuntimeError, match="dev eval exploded"):
+        train(cfg, _dev_loader=_Boom())
+    final = Path(cfg.checkpoint_dir) / "final.pt"
+    assert final.exists()
+    assert load_checkpoint(final)["step"] == 3

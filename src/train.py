@@ -41,7 +41,8 @@ from src.optim import build_muon_optimizer
 log = logging.getLogger(__name__)
 
 __all__ = ["TrainingConfig", "split_params_by_decay", "CosineWithWarmup",
-           "WSDWithWarmup", "build_optimizer", "build_scheduler", "micro_step",
+           "WSDWithWarmup", "build_optimizer", "build_scheduler",
+           "check_finite_step", "micro_step",
            "evaluate", "save_checkpoint", "load_checkpoint",
            "make_train_loader", "train"]
 
@@ -144,11 +145,46 @@ def split_params_by_decay(model: nn.Module, weight_decay: float = 0.1
     return [g for g in groups if g["params"]]
 
 
+def _restore_schedule_position(sched, d: dict, fields: tuple[str, ...]) -> None:
+    """Resume contract shared by both schedulers.
+
+    The checkpoint contributes only the *position* (``step``); the curve is
+    always the one built from the current config. This is what makes
+    "resume with a larger ``--max-steps``" extend the run instead of leaving
+    it at ``floor_lr``. Every field that differs from the checkpoint is logged
+    at WARNING so a changed schedule is never silent.
+    """
+    step = int(d["step"])
+    for name in fields:
+        if name not in d:
+            continue
+        old, new = d[name], getattr(sched, name)
+        if float(old) != float(new):
+            log.warning(
+                "scheduler resume at step %d: %s differs (checkpoint=%s, "
+                "config=%s); using config", step, name, old, new)
+    if "decay_steps" in fields and "decay_steps" in d:
+        old_decay_start = max(int(d["warmup_steps"]),
+                              int(d["max_steps"]) - int(d["decay_steps"]))
+        old_lr = type(sched)._lr_from(d, step)
+        new_lr = sched._lr_at(step)
+        if step >= old_decay_start and new_lr > old_lr:
+            log.warning(
+                "scheduler resume at step %d is past the checkpoint's decay "
+                "start (%d): lr jumps %.3e -> %.3e; branch from a plateau "
+                "checkpoint to avoid the discontinuity",
+                step, old_decay_start, old_lr, new_lr)
+    sched._step = step
+    sched._apply(step)
+
+
 class CosineWithWarmup:
     """Linear warmup (0 -> peak_lr) + cosine annealing (peak_lr -> floor_lr).
 
     ``get_lr(step)`` evaluates the exact schedule curve; ``step()`` applies it
-    to all optimizer ``param_groups``. State is serializable for checkpoint resume.
+    to all optimizer ``param_groups``. State is serializable for checkpoint
+    resume: ``load_state_dict`` restores the position only, the curve comes
+    from the constructor arguments (see :func:`_restore_schedule_position`).
     """
 
     def __init__(self, optimizer: torch.optim.Optimizer, peak_lr: float,
@@ -191,12 +227,8 @@ class CosineWithWarmup:
                 "floor_lr": self.floor_lr}
 
     def load_state_dict(self, d: dict) -> None:
-        self.peak_lr = float(d["peak_lr"])
-        self.warmup_steps = int(d["warmup_steps"])
-        self.max_steps = int(d["max_steps"])
-        self.floor_lr = float(d.get("floor_lr", 1e-5))
-        self._step = int(d["step"])
-        self._apply(self._step)
+        _restore_schedule_position(
+            self, d, ("peak_lr", "warmup_steps", "max_steps", "floor_lr"))
 
 
 class WSDWithWarmup:
@@ -251,13 +283,20 @@ class WSDWithWarmup:
                 "decay_steps": self.decay_steps, "floor_lr": self.floor_lr}
 
     def load_state_dict(self, d: dict) -> None:
-        self.peak_lr = float(d["peak_lr"])
-        self.warmup_steps = int(d["warmup_steps"])
-        self.max_steps = int(d["max_steps"])
-        self.decay_steps = int(d.get("decay_steps", self.decay_steps))
-        self.floor_lr = float(d.get("floor_lr", 1e-5))
-        self._step = int(d["step"])
-        self._apply(self._step)
+        _restore_schedule_position(
+            self, d, ("peak_lr", "warmup_steps", "max_steps", "decay_steps",
+                      "floor_lr"))
+
+    @classmethod
+    def _lr_from(cls, d: dict, step: int) -> float:
+        """LR that a checkpoint's own schedule ``d`` would give at ``step``."""
+        ref = cls.__new__(cls)
+        ref.peak_lr = float(d["peak_lr"])
+        ref.warmup_steps = int(d["warmup_steps"])
+        ref.max_steps = int(d["max_steps"])
+        ref.decay_steps = int(d["decay_steps"])
+        ref.floor_lr = float(d.get("floor_lr", 1e-5))
+        return ref._lr_at(step)
 
 
 def build_optimizer(model: nn.Module, cfg: TrainingConfig
@@ -294,6 +333,24 @@ def _amp_ctx(device: torch.device, dtype: torch.dtype):
         return nullcontext()
     dev_type = "cuda" if device.type == "cuda" else "cpu"
     return torch.amp.autocast(device_type=dev_type, dtype=dtype)
+
+
+def check_finite_step(loss: float, grad_norm: float | None, step: int) -> None:
+    """Fail-safe: abort *before* ``optimizer.step()`` on a non-finite step.
+
+    A NaN/Inf loss or gradient norm would otherwise poison the weights and
+    every later checkpoint; raising here leaves the last periodic checkpoint
+    on disk as the newest (known-good) state. ``step`` is the 1-based
+    optimizer step that was about to be applied.
+    """
+    if not math.isfinite(loss):
+        raise FloatingPointError(
+            f"non-finite loss ({loss}) at step {step}; aborting before "
+            "optimizer.step() (last periodic checkpoint is the safe state)")
+    if grad_norm is not None and not math.isfinite(grad_norm):
+        raise FloatingPointError(
+            f"non-finite gradient norm ({grad_norm}) at step {step}; aborting "
+            "before optimizer.step() (last periodic checkpoint is the safe state)")
 
 
 def micro_step(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
@@ -533,8 +590,12 @@ def train(cfg: TrainingConfig, model: nn.Module | None = None,
             samples_seen += x.shape[0]
             tokens_done += x.shape[0] * cfg.seq_len
 
+        grad_norm = None
         if cfg.grad_clip is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                model.parameters(), cfg.grad_clip))
+        check_finite_step(step_loss / cfg.grad_accum, grad_norm,
+                          step=global_step + 1)
         optimizer.step()
         scheduler.step()
         global_step += 1
@@ -564,6 +625,14 @@ def train(cfg: TrainingConfig, model: nn.Module | None = None,
                             samples_seen=samples_seen)
             log.info("saved checkpoint: %s", ckpt_path)
 
+    # Persist the trained weights first: a failure in the final evaluation
+    # must never cost the steps since the last periodic checkpoint.
+    if cfg.checkpoint_every:
+        final_path = Path(cfg.checkpoint_dir) / "final.pt"
+        save_checkpoint(final_path, model, optimizer, scheduler, global_step,
+                        samples_seen=samples_seen)
+        log.info("saved checkpoint: %s", final_path)
+
     # Final evaluation
     ev = run_dev_eval(model)
     summary.update({
@@ -575,10 +644,6 @@ def train(cfg: TrainingConfig, model: nn.Module | None = None,
     })
     if "por_estrato" in ev:
         summary["final_por_estrato"] = ev["por_estrato"]
-    if cfg.checkpoint_every:
-        save_checkpoint(Path(cfg.checkpoint_dir) / "final.pt",
-                        model, optimizer, scheduler, global_step,
-                        samples_seen=samples_seen)
     return summary
 
 

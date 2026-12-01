@@ -51,6 +51,7 @@ from src.train import (  # noqa: E402
     CosineWithWarmup,
     WSDWithWarmup,
     _amp_ctx,
+    check_finite_step,
     load_checkpoint,
     save_checkpoint,
     split_params_by_decay,
@@ -235,7 +236,9 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
                     z = torch.logsumexp(logits_f[valid_mask], dim=-1).square().mean()
                     loss = ce + args.z_loss * z
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(
+            model.parameters(), args.grad_clip))
+        check_finite_step(loss.item(), grad_norm, step=step)
         opt.step()
         sched.step()
 
@@ -255,10 +258,11 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
             log.info("SFT EVAL step %d: dev_bpb %.4f%s",
                      step, ev["bpb"], " (NEW BEST)" if is_best else "")
 
-    after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
-                     args.mask_header, args.dtype, device)
+    # Persist the fine-tuned weights before the final evaluation (see src.train).
     out_path = Path(args.out_dir) / "bertso_sft.pt"
     save_checkpoint(out_path, model, opt, sched, args.max_steps)
+    after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
+                     args.mask_header, args.dtype, device)
     if after["bpb"] < best_bpb or not saved_best:
         best_bpb = after["bpb"]
         best_step = args.max_steps

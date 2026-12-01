@@ -126,3 +126,61 @@ def test_bpe_dataset_streaming_y_offset(tmp_path):
     assert x0.shape == (32,) and y0.shape == (32,)
     assert torch.equal(y0[:-1], x0[1:])
     assert torch.equal(x0, x2) and torch.equal(y0, y2)
+
+
+# ------------------------------------------------------------------ training CLI
+def _tiny_bpe_train_cfg(tmp_path: Path, **over):
+    from scripts.train_bpe_baseline import BPETrainingConfig
+
+    train_bin, dev_bin, dev_man, tok_path, V = _make_tiny_bpe_env(tmp_path)
+    base = dict(
+        vocab_size=V, hidden_dim=48, num_layers=1, num_heads=4, ffn_dim=96,
+        max_seq_len=64, seq_len=32, byte_window=256,
+        eval_windows_per_estratum=2, batch_size=2, num_workers=0,
+        pin_memory=False, dtype=torch.float32,
+        corpus_path=str(train_bin), tokenizer_path=str(tok_path),
+        dev_corpus_path=str(dev_bin), dev_manifest_path=str(dev_man),
+        split_stats_path=str(tmp_path / "missing_stats.json"),
+        peak_lr=1e-3, warmup_steps=1, max_steps=3,
+        log_every=0, eval_every=0, checkpoint_every=2,
+        checkpoint_dir=str(tmp_path / "ckpts_bpe"), seed=0, cpu=True)
+    base.update(over)
+    return BPETrainingConfig(**base)
+
+
+def test_bpe_final_checkpoint_is_saved_before_final_eval(tmp_path, monkeypatch):
+    """A crash in the final BPE evaluation must not lose the trained weights."""
+    import pytest
+    import scripts.train_bpe_baseline as tb
+
+    cfg = _tiny_bpe_train_cfg(tmp_path)
+
+    def _boom(self, *a, **k):
+        raise RuntimeError("bpe dev eval exploded")
+
+    monkeypatch.setattr(tb.StratifiedBPEDevEvaluator, "evaluate", _boom)
+    with pytest.raises(RuntimeError, match="bpe dev eval exploded"):
+        tb.train_bpe(cfg)
+    final = Path(cfg.checkpoint_dir) / "final.pt"
+    assert final.exists()
+    assert torch.load(final, map_location="cpu", weights_only=False)["step"] == 3
+
+
+def test_bpe_train_aborts_on_non_finite_loss(tmp_path, monkeypatch):
+    """A NaN loss stops the BPE run before optimizer.step()/checkpointing."""
+    import pytest
+    import scripts.train_bpe_baseline as tb
+
+    cfg = _tiny_bpe_train_cfg(tmp_path, checkpoint_every=1)
+    real_build = tb.build_bpe_model
+
+    def _poisoned(model_cfg):
+        m = real_build(model_cfg)
+        with torch.no_grad():
+            m.tok_emb.weight.fill_(float("nan"))
+        return m
+
+    monkeypatch.setattr(tb, "build_bpe_model", _poisoned)
+    with pytest.raises(FloatingPointError, match="step 1"):
+        tb.train_bpe(cfg)
+    assert not list(Path(cfg.checkpoint_dir).glob("*.pt"))
