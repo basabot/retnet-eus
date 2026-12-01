@@ -586,3 +586,57 @@ def test_overfit_smoke_applies_compile_chunk_and_grad_ckpt(tmp_path, monkeypatch
     assert compiled == [seen["model"]], "cfg.compile_model must reach torch.compile"
     assert seen["model"].gradient_checkpointing is True
     assert seen["model_cfg"].chunk_size == 32 and seen["model_cfg"].use_chunkwise
+
+
+# ------------------------------------------------------------------ opt-in architecture A/B flags
+def test_cli_arch_ab_flags_are_opt_in():
+    from src.train import parse_args
+    d = parse_args([])
+    assert d.qk_norm_pre_rope is False and d.muon_gates_adamw is False
+    assert d.model_config().qk_norm_pre_rope is False
+    c = parse_args(["--qk-norm-pre-rope", "--muon-gates-adamw"])
+    assert c.qk_norm_pre_rope is True and c.muon_gates_adamw is True
+    assert c.model_config().qk_norm_pre_rope is True
+
+
+@pytest.mark.parametrize("mode,gate_names", [
+    ("gated", ("decay_proj",)), ("delta", ("decay_proj", "beta_proj"))])
+def test_muon_gate_projections_move_to_adamw_only_when_requested(mode, gate_names):
+    from src.optim import build_muon_optimizer
+    model = build_model(ModelConfig(hidden_dim=64, num_layers=1, num_heads=4,
+                                    ffn_dim=128, max_seq_len=64,
+                                    retention_mode=mode), dtype=torch.float32)
+    gates = {id(p) for n, p in model.named_parameters()
+             if any(f".{g}." in n for g in gate_names)}
+    assert len(gates) == len(gate_names)
+
+    def muon_ids(opt):
+        return {id(p) for g in opt.param_groups if g["use_muon"] for p in g["params"]}
+
+    def adam_decay_ids(opt):
+        return {id(p) for g in opt.param_groups
+                if not g["use_muon"] and g["weight_decay"] > 0 for p in g["params"]}
+
+    default = build_muon_optimizer(model)
+    assert gates <= muon_ids(default), "default grouping must stay unchanged"
+    moved = build_muon_optimizer(model, gates_on_adamw=True)
+    assert not (gates & muon_ids(moved))
+    assert gates <= adam_decay_ids(moved)
+    assert id(model.blocks[0].retention.q_proj.weight) in muon_ids(moved)
+
+
+def test_train_with_arch_ab_flags_runs_and_resumes(tmp_path):
+    cfg = _tiny_cfg(tmp_path, optimizer="muon", scheduler="wsd", decay_steps=2,
+                    retention_mode="gated", qk_norm_pre_rope=True,
+                    muon_gates_adamw=True, max_steps=4, warmup_steps=1,
+                    peak_lr=1e-3, checkpoint_every=2)
+    s1 = train(cfg)
+    assert math.isfinite(s1["final_loss"])
+    ck = load_checkpoint(Path(cfg.checkpoint_dir) / "step_2.pt")
+    assert "blocks.0.retention.q_norm_pre.weight" in ck["model"]
+    s2 = train(replace(cfg, resume_from=str(Path(cfg.checkpoint_dir) / "step_2.pt")))
+    assert s2["steps"] == 4
+    # A default-order model must refuse this checkpoint (no silent cross-load).
+    with pytest.raises(RuntimeError, match="q_norm"):
+        train(replace(cfg, qk_norm_pre_rope=False,
+                      resume_from=str(Path(cfg.checkpoint_dir) / "step_2.pt")))

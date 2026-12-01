@@ -470,3 +470,101 @@ def test_gated_deltanet_backward_muon_bf16_y_param_count():
     # 85M default config with delta mode remains in [80M, 90M]
     n_delta = count_parameters(build_model(ModelConfig(retention_mode="delta")))
     assert 80_000_000 <= n_delta <= 90_000_000
+
+
+# ---------------------------------------------------------------- QK-Norm order (opt-in)
+def _qk_norms(layer: RetentionLayer):
+    if layer.q_norm_pre is not None:
+        return layer.q_norm_pre, layer.k_norm_pre
+    return layer.q_norm, layer.k_norm
+
+
+def _randomize_qk_gains(model_or_layer) -> None:
+    """Non-uniform per-dim gains (the trained regime; ones-init hides the order)."""
+    g = torch.Generator().manual_seed(7)
+    for mod in model_or_layer.modules():
+        if isinstance(mod, RetentionLayer):
+            for norm in _qk_norms(mod):
+                with torch.no_grad():
+                    norm.weight.copy_(0.5 + torch.rand(norm.weight.shape, generator=g))
+
+
+def test_qk_norm_pre_rope_is_opt_in_and_default_keys_unchanged():
+    assert ModelConfig().qk_norm_pre_rope is False
+    layer = RetentionLayer(tiny_cfg())
+    assert layer.q_norm is not None and layer.q_norm_pre is None
+    keys = set(build_model(tiny_cfg()).state_dict())
+    assert "blocks.0.retention.q_norm.weight" in keys
+    assert not any("norm_pre" in k for k in keys)
+
+
+def test_qk_norm_pre_rope_requires_qk_norm():
+    with pytest.raises(ValueError, match="qk_norm"):
+        RetentionLayer(tiny_cfg(qk_norm=False, qk_norm_pre_rope=True))
+
+
+def test_qk_norm_order_mismatch_fails_loud_on_load():
+    """Both orders must not share state-dict keys: checkpoints carry no config,
+    so a silent cross-load would compute a different function."""
+    post = build_model(tiny_cfg())
+    pre = build_model(tiny_cfg(qk_norm_pre_rope=True))
+    assert "blocks.0.retention.q_norm_pre.weight" in pre.state_dict()
+    assert count_parameters(pre) == count_parameters(post)
+    with pytest.raises(RuntimeError, match="q_norm"):
+        pre.load_state_dict(post.state_dict())
+    with pytest.raises(RuntimeError, match="q_norm"):
+        post.load_state_dict(pre.state_dict())
+
+
+@pytest.mark.parametrize("pre_rope,shift_invariant", [(True, True), (False, False)])
+def test_qk_norm_order_relative_position_invariance(pre_rope, shift_invariant):
+    """With trained (non-uniform) gains, Q.K must depend only on i-j when the
+    gains are applied before RoPE; after RoPE the score also depends on the
+    absolute position (documents the default's behavior)."""
+    torch.manual_seed(0)
+    layer = RetentionLayer(tiny_cfg(qk_norm_pre_rope=pre_rope)).float().eval()
+    _randomize_qk_gains(layer)
+    x = torch.randn(1, 1, 64).expand(1, 24, 64).contiguous()   # same content at every position
+    with torch.no_grad():
+        _, q, k, _, _, _ = layer._project(x)
+    scores = torch.einsum("bhid,bhjd->bhij", q.float(), k.float())   # [1,H,L,L]
+    a = scores[..., 12:20, 4:12]          # pairs (i, j)
+    b = scores[..., 16:24, 8:16]          # pairs (i+4, j+4)
+    max_diff = (a - b).abs().max().item()
+    if shift_invariant:
+        assert max_diff < 1e-4
+    else:
+        assert max_diff > 1e-2
+
+
+@pytest.mark.parametrize("mode", ["fixed", "gated", "delta"])
+def test_qk_norm_pre_rope_equivalence_all_forms(mode):
+    """pre-RoPE QK-Norm: parallel == recurrent == chunkwise == step_recurrent."""
+    torch.manual_seed(3)
+    cfg = tiny_cfg(hidden_dim=32, num_layers=2, num_heads=4, ffn_dim=64,
+                   retention_mode=mode, qk_norm_pre_rope=True)
+    model = build_model(cfg).float().eval()
+    _randomize_qk_gains(model)
+    for blk in model.blocks:
+        if blk.retention.decay_proj is not None:
+            torch.nn.init.normal_(blk.retention.decay_proj.weight, std=0.3)
+        if blk.retention.beta_proj is not None:
+            torch.nn.init.normal_(blk.retention.beta_proj.weight, std=0.3)
+    layer = model.blocks[0].retention
+    h_in = torch.randn(2, 37, 32)
+    with torch.no_grad():
+        out_rec = layer.forward_recurrent(h_in)
+        out_chk = layer.forward_chunkwise(h_in, chunk_size=16)
+        if mode != "delta":                 # delta has no dense parallel form
+            assert (layer(h_in) - out_rec).abs().max().item() < 1e-4
+    assert (out_rec - out_chk).abs().max().item() < 1e-4
+
+    x = torch.randint(0, 256, (2, 20), dtype=torch.uint8)
+    with torch.no_grad():
+        logits_par = model(x)
+        states = model.init_recurrent_states(2, x.device)
+        outs = []
+        for pos in range(x.shape[1]):
+            lt, states = model.step_recurrent(x[:, pos:pos + 1], states, pos)
+            outs.append(lt)
+    assert (logits_par - torch.cat(outs, dim=1)).abs().max().item() < 1e-4

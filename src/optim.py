@@ -126,8 +126,16 @@ def build_muon_optimizer(
     eps: float = 1e-8,
     momentum: float = 0.95,
     ns_steps: int = 5,
+    gates_on_adamw: bool = False,
 ) -> MuonWithAuxAdam:
-    """Split weights into 3 groups: Muon (2D hidden), AdamW decay (input/head), and AdamW no-decay (1D)."""
+    """Split weights into 3 groups: Muon (2D hidden), AdamW decay (input/head), and AdamW no-decay (1D).
+
+    ``gates_on_adamw`` (opt-in, A/B only; default keeps the grouping
+    unchanged): move the zero-initialized ``[num_heads, hidden_dim]`` gate
+    projections ``decay_proj`` / ``beta_proj`` (GLA / Gated DeltaNet) from Muon
+    to AdamW. Muon orthogonalizes the update, so every step moves all gate
+    logits by a similar amount regardless of the gradient magnitude.
+    """
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
     adam_no_decay: list[nn.Parameter] = []
@@ -140,8 +148,13 @@ def build_muon_optimizer(
             or name.startswith("tok_emb.")
             or name.startswith("head.")
         )
+        is_gate = ".decay_proj." in name or ".beta_proj." in name
         if "bias" in name or p.dim() < 2:
             adam_no_decay.append(p)
+        elif is_gate and gates_on_adamw:
+            # ASSUMPTION: [2D matrices get weight decay like the I/O matrices;
+            # for a zero-init gate, decay pulls toward the fixed gamma_h prior]
+            adam_decay.append(p)
         elif p.dim() == 2 and not is_io:
             muon_params.append(p)
         else:

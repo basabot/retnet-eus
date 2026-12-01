@@ -76,11 +76,19 @@ class ModelConfig:
     input_layer: str = "bits"
     # Stability, GLA, and Gated DeltaNet options:
     # - qk_norm: per-head RMSNorm on Q and K after RoPE (stabilizes long bf16 runs).
+    # - qk_norm_pre_rope (opt-in, A/B only; default False = unchanged behavior):
+    #   apply the QK-Norm *before* RoPE. The learned per-dimension gains then
+    #   commute with the rotation, so Q.K depends only on the relative offset;
+    #   applied after RoPE (default) trained gains make it depend on the
+    #   absolute position too. The two orders use different parameter names
+    #   (q_norm / q_norm_pre) so a checkpoint from one cannot be loaded into
+    #   the other by mistake (checkpoints carry no config).
     # - retention_mode: "fixed" (standard RetNet gamma_h), "gated" (GLA-style
     #   data-dependent decay initialized at gamma_h), or "delta" (Gated DeltaNet:
     #   data-dependent decay + delta rule associative memory update).
     # - use_fla: use Triton kernels from flash-linear-attention if installed.
     qk_norm: bool = True
+    qk_norm_pre_rope: bool = False
     retention_mode: str = "fixed"
     use_fla: bool = False
 
@@ -217,9 +225,17 @@ class RetentionLayer(nn.Module):
         self.g_proj = nn.Linear(cfg.hidden_dim, cfg.hidden_dim, bias=False)
         self.wo = nn.Linear(cfg.hidden_dim, cfg.hidden_dim, bias=False)
         self.norm = RMSNorm(cfg.hidden_dim, cfg.eps)
-        # Per-head QK-Norm (bias-free fp32 RMSNorm): prevents logit/retention spikes
-        self.q_norm = RMSNorm(self.head_dim, cfg.eps) if cfg.qk_norm else None
-        self.k_norm = RMSNorm(self.head_dim, cfg.eps) if cfg.qk_norm else None
+        # Per-head QK-Norm (bias-free fp32 RMSNorm): prevents logit/retention spikes.
+        # Exactly one of (q_norm, k_norm) [after RoPE, default] or
+        # (q_norm_pre, k_norm_pre) [before RoPE, opt-in] exists when qk_norm is on.
+        if cfg.qk_norm_pre_rope and not cfg.qk_norm:
+            raise ValueError("qk_norm_pre_rope=True requires qk_norm=True")
+        post_rope = cfg.qk_norm and not cfg.qk_norm_pre_rope
+        pre_rope = cfg.qk_norm and cfg.qk_norm_pre_rope
+        self.q_norm = RMSNorm(self.head_dim, cfg.eps) if post_rope else None
+        self.k_norm = RMSNorm(self.head_dim, cfg.eps) if post_rope else None
+        self.q_norm_pre = RMSNorm(self.head_dim, cfg.eps) if pre_rope else None
+        self.k_norm_pre = RMSNorm(self.head_dim, cfg.eps) if pre_rope else None
         # Per-head GroupNorm (bias-free RMSNorm): stabilizes output scale across
         # heads with different gamma_h (1 / (1 - gamma_h)) on long sequences.
         self.group_norm_weight = nn.Parameter(torch.ones(cfg.hidden_dim))
@@ -306,6 +322,9 @@ class RetentionLayer(nn.Module):
         q = self.q_proj(h).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(h).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(h).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm_pre is not None:
+            q = self.q_norm_pre(q)
+            k = self.k_norm_pre(k)
         q = self.rope(q, L).to(q.dtype)                # RoPE fp32 -> bf16
         k = self.rope(k, L).to(k.dtype)
         if self.q_norm is not None:
@@ -581,6 +600,9 @@ class RetentionLayer(nn.Module):
         q = self.q_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm_pre is not None:
+            q = self.q_norm_pre(q)
+            k = self.k_norm_pre(k)
         q = self.rope.forward_step(q, pos).to(q.dtype)
         k = self.rope.forward_step(k, pos).to(k.dtype)
         if self.q_norm is not None:

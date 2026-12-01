@@ -66,6 +66,7 @@ class TrainingConfig:
     use_chunkwise: bool = True
     chunk_size: int = 64
     qk_norm: bool = True
+    qk_norm_pre_rope: bool = False  # opt-in A/B: QK-Norm before RoPE (see ModelConfig)
     retention_mode: str = "fixed"   # "fixed" (RetNet) | "gated" (GLA) | "delta" (Gated DeltaNet)
     use_fla: bool = False
     dtype: torch.dtype = torch.bfloat16  # forward autocast dtype;
@@ -88,6 +89,7 @@ class TrainingConfig:
     curriculum_every: int = 2000               # steps between phase updates
     # --- optimizer / scheduler ---
     optimizer: str = "adamw"        # "adamw" | "muon"
+    muon_gates_adamw: bool = False  # opt-in A/B: decay_proj/beta_proj on AdamW
     scheduler: str = "cosine"       # "cosine" | "wsd" (Warmup-Stable-Decay)
     decay_steps: int | None = None  # WSD only (None = 10% of max_steps)
     peak_lr: float = 3e-4
@@ -119,8 +121,8 @@ class TrainingConfig:
             max_seq_len=self.max_seq_len, vocab_size=self.vocab_size,
             dtype=self.dtype, use_chunkwise=self.use_chunkwise,
             chunk_size=self.chunk_size, input_layer=self.input_layer,
-            qk_norm=self.qk_norm, retention_mode=self.retention_mode,
-            use_fla=self.use_fla)
+            qk_norm=self.qk_norm, qk_norm_pre_rope=self.qk_norm_pre_rope,
+            retention_mode=self.retention_mode, use_fla=self.use_fla)
 
 
 def split_params_by_decay(model: nn.Module, weight_decay: float = 0.1
@@ -303,9 +305,11 @@ def build_optimizer(model: nn.Module, cfg: TrainingConfig
                     ) -> torch.optim.Optimizer:
     """Build AdamW (decay/no-decay groups) or hybrid Muon (2D hidden + AdamW)."""
     if cfg.optimizer == "muon":
+        # getattr: the BPE baseline config shares this builder and has no gates.
         return build_muon_optimizer(
             model, lr=cfg.peak_lr, weight_decay=cfg.weight_decay,
-            betas=(cfg.beta1, cfg.beta2), eps=cfg.eps)
+            betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
+            gates_on_adamw=getattr(cfg, "muon_gates_adamw", False))
     if cfg.optimizer != "adamw":
         raise ValueError(f"optimizer must be 'adamw' or 'muon', got {cfg.optimizer!r}")
     groups = split_params_by_decay(model, cfg.weight_decay)
@@ -671,6 +675,11 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
                    help="use O(N^2) parallel retention form (short sequences only)")
     p.add_argument("--chunk-size", type=int, default=64)
     p.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
+    p.add_argument("--qk-norm-pre-rope", action="store_true",
+                   help="EXPERIMENTAL (A/B only): apply QK-Norm before RoPE. "
+                        "Uses different parameter names, so finetune/eval/"
+                        "generate scripts (which do not expose this flag) "
+                        "refuse such a checkpoint instead of misloading it")
     p.add_argument("--retention-mode", default="fixed",
                    choices=["fixed", "gated", "delta"],
                    help="fixed=RetNet gamma_h | gated=GLA | delta=Gated DeltaNet")
@@ -702,6 +711,9 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
     p.add_argument("--curriculum-every", type=int, default=2000)
     # optimizer / scheduler
     p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    p.add_argument("--muon-gates-adamw", action="store_true",
+                   help="EXPERIMENTAL (A/B only): with --optimizer muon, train "
+                        "the decay_proj/beta_proj gate projections with AdamW")
     p.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
     p.add_argument("--decay-steps", type=int, default=None,
                    help="WSD only: final decay steps (default 10%% of max-steps)")
@@ -742,6 +754,7 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
         use_chunkwise=not args.no_chunkwise,
         chunk_size=args.chunk_size,
         qk_norm=args.qk_norm,
+        qk_norm_pre_rope=args.qk_norm_pre_rope,
         retention_mode=args.retention_mode,
         use_fla=args.use_fla,
         dtype=args.dtype,
@@ -755,7 +768,8 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
         samples_per_epoch=args.samples_per_epoch, num_workers=args.num_workers,
         pin_memory=not args.no_pin_memory,
         curriculum_order=curriculum, curriculum_every=args.curriculum_every,
-        optimizer=args.optimizer, scheduler=args.scheduler,
+        optimizer=args.optimizer, muon_gates_adamw=args.muon_gates_adamw,
+        scheduler=args.scheduler,
         decay_steps=args.decay_steps,
         peak_lr=args.peak_lr, warmup_steps=args.warmup_steps,
         max_steps=args.max_steps, weight_decay=args.weight_decay,
