@@ -86,8 +86,12 @@ def parse_args(argv: list[str] | None = None
                     choices=["bits", "embedding"])
     ap.add_argument("--retention-mode", default="fixed",
                     choices=["fixed", "gated", "delta"])
+    ap.add_argument("--qk-norm-pre-rope", action="store_true",
+                    help="opt-in: apply QK-Norm before RoPE")
     ap.add_argument("--optimizer", default="adamw",
                     choices=["adamw", "muon"])
+    ap.add_argument("--muon-gates-adamw", action="store_true",
+                    help="opt-in: with --optimizer muon, train decay_proj/beta_proj with AdamW")
     ap.add_argument("--chunk-size", type=int, default=64,
                     help="chunkwise retention chunk (use the pretrain value)")
     ap.add_argument("--gradient-checkpointing", action="store_true")
@@ -102,7 +106,10 @@ def parse_args(argv: list[str] | None = None
         batch_size=args.batch_size, hidden_dim=args.hidden_dim,
         num_layers=args.num_layers, num_heads=args.num_heads,
         ffn_dim=args.ffn_dim, input_layer=args.input_layer,
-        retention_mode=args.retention_mode, optimizer=args.optimizer,
+        retention_mode=args.retention_mode,
+        qk_norm_pre_rope=args.qk_norm_pre_rope,
+        optimizer=args.optimizer,
+        muon_gates_adamw=args.muon_gates_adamw,
         chunk_size=args.chunk_size,
         gradient_checkpointing=args.gradient_checkpointing,
         compile_model=args.compile_model, use_fla=args.use_fla,

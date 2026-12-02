@@ -553,14 +553,16 @@ def test_overfit_smoke_cli_covers_production_graph_flags():
     cfg, args = parse_args([
         "--compile", "--use-fla", "--chunk-size", "256",
         "--gradient-checkpointing", "--retention-mode", "gated",
-        "--optimizer", "muon"])
+        "--optimizer", "muon", "--qk-norm-pre-rope", "--muon-gates-adamw"])
     assert cfg.compile_model is True
     assert cfg.use_fla is True
     assert cfg.chunk_size == 256
     assert cfg.gradient_checkpointing is True
     assert cfg.retention_mode == "gated" and cfg.optimizer == "muon"
+    assert cfg.qk_norm_pre_rope is True and cfg.muon_gates_adamw is True
     d, _ = parse_args([])
     assert (d.compile_model, d.use_fla, d.gradient_checkpointing) == (False, False, False)
+    assert (d.qk_norm_pre_rope, d.muon_gates_adamw) == (False, False)
     assert d.chunk_size == 64
 
 

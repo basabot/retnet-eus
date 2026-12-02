@@ -239,7 +239,7 @@ def evaluate_retnet_mode(
     return {"summary": summary, "samples": records}
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--untrained", action="store_true",
@@ -270,9 +270,16 @@ def main() -> None:
     ap.add_argument("--retention-mode", default="fixed",
                     choices=["fixed", "gated", "delta"])
     ap.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
+    ap.add_argument("--qk-norm-pre-rope", action="store_true",
+                    help="opt-in: apply QK-Norm before RoPE (must match checkpoint)")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--json-out", default=None)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
     meters = tuple(m.strip() for m in args.meters.split(",") if m.strip())
     if args.prompts_file and Path(args.prompts_file).exists():
@@ -303,7 +310,7 @@ def main() -> None:
         hidden_dim=args.hidden_dim, num_layers=args.num_layers,
         num_heads=args.num_heads, ffn_dim=args.ffn_dim,
         input_layer=args.input_layer, retention_mode=args.retention_mode,
-        qk_norm=args.qk_norm)
+        qk_norm=args.qk_norm, qk_norm_pre_rope=args.qk_norm_pre_rope)
     model = build_model(cfg).to(device)
     if args.checkpoint:
         ckpt = load_checkpoint(args.checkpoint)

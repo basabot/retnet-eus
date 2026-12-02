@@ -35,6 +35,7 @@ def probe_chunk(chunk: int, args) -> dict:
                       num_heads=args.num_heads, ffn_dim=args.ffn_dim,
                       max_seq_len=args.seq_len, use_chunkwise=True,
                       chunk_size=chunk, qk_norm=args.qk_norm,
+                      qk_norm_pre_rope=args.qk_norm_pre_rope,
                       retention_mode=args.retention_mode, use_fla=args.use_fla)
     model = build_model(cfg).to(device)          # fp32 master + autocast
     model.gradient_checkpointing = args.grad_ckpt
@@ -90,6 +91,8 @@ def main() -> None:
     ap.add_argument("--ffn-dim", type=int, default=1792)
     ap.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
     ap.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
+    ap.add_argument("--qk-norm-pre-rope", action="store_true",
+                    help="opt-in: apply QK-Norm before RoPE")
     ap.add_argument("--retention-mode", default="fixed", choices=["fixed", "gated", "delta"])
     ap.add_argument("--use-fla", action="store_true")
     ap.add_argument("--compile", dest="compile_model", action="store_true")

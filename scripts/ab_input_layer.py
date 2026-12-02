@@ -112,7 +112,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ffn-dim", type=int, default=1792)
     ap.add_argument("--retention-mode", default="fixed",
                     choices=["fixed", "gated", "delta"])
+    ap.add_argument("--qk-norm-pre-rope", action="store_true",
+                    help="opt-in: apply QK-Norm before RoPE")
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    ap.add_argument("--muon-gates-adamw", action="store_true",
+                    help="opt-in: with --optimizer muon, train decay_proj/beta_proj with AdamW")
     ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
     ap.add_argument("--use-fla", action="store_true")
     ap.add_argument("--out-dir", default="data/ab")
@@ -136,7 +140,10 @@ def main(argv: list[str] | None = None) -> None:
         use_chunkwise=True, gradient_checkpointing=not args.cpu,
         hidden_dim=args.hidden_dim, num_layers=args.num_layers,
         num_heads=args.num_heads, ffn_dim=args.ffn_dim,
-        retention_mode=args.retention_mode, optimizer=args.optimizer,
+        retention_mode=args.retention_mode,
+        qk_norm_pre_rope=args.qk_norm_pre_rope,
+        optimizer=args.optimizer,
+        muon_gates_adamw=args.muon_gates_adamw,
         scheduler=args.scheduler, use_fla=args.use_fla,
         max_seq_len=max(args.seq_len, 256))
     stats = json.loads(stats_path.read_text(encoding="utf-8"))

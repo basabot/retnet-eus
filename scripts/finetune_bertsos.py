@@ -136,16 +136,25 @@ def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
                    mask_header: bool = True,
                    oinak_dropout: float = 0.0,
                    rng: random.Random | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    """Builds batch ``(x uint8 [B,L], y long [B,L])`` with ``-100`` on pad/header."""
-    B = len(indices)
-    x = torch.full((B, seq_len), 10, dtype=torch.uint8)       # pad '\n'
-    y = torch.full((B, seq_len), -100, dtype=torch.long)
+    """Builds batch ``(x uint8 [B,L], y long [B,L])`` with ``-100`` on pad/header.
 
-    for b, idx in enumerate(indices):
+    Pads dynamically to ``min(seq_len, max_unit_len_in_batch)`` so short batches
+    do not waste compute on trailing ``-100`` pad positions (causally identical
+    to padding to ``seq_len``).
+    """
+    B = len(indices)
+    chunks: list[bytes] = []
+    for idx in indices:
         raw_chunk = units[idx]
         if oinak_dropout > 0.0 and rng is not None and rng.random() < oinak_dropout:
             raw_chunk = _strip_oinak_line(raw_chunk)
-        chunk = raw_chunk[:seq_len + 1]
+        chunks.append(raw_chunk[:seq_len + 1])
+
+    batch_len = max(1, max((len(c) - 1 for c in chunks), default=1))
+    x = torch.full((B, batch_len), 10, dtype=torch.uint8)     # pad '\n'
+    y = torch.full((B, batch_len), -100, dtype=torch.long)
+
+    for b, chunk in enumerate(chunks):
         n = len(chunk) - 1
         if n <= 0:
             continue
@@ -257,7 +266,9 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
     _log_sft_truncation(dev_units, args.seq_len, "dev")
 
     if args.optimizer == "muon":
-        opt = build_muon_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+        opt = build_muon_optimizer(
+            model, lr=args.lr, weight_decay=args.weight_decay,
+            gates_on_adamw=getattr(args, "muon_gates_adamw", False))
     else:
         opt = torch.optim.AdamW(
             split_params_by_decay(model, args.weight_decay),
@@ -529,7 +540,9 @@ def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
     out_path = Path(args.out_dir) / "bertso_rft.pt"
 
     if args.optimizer == "muon":
-        opt = build_muon_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+        opt = build_muon_optimizer(
+            model, lr=args.lr, weight_decay=args.weight_decay,
+            gates_on_adamw=getattr(args, "muon_gates_adamw", False))
     else:
         opt = torch.optim.AdamW(
             split_params_by_decay(model, args.weight_decay),
@@ -563,7 +576,9 @@ def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
                         z = torch.logsumexp(logits_f[valid_mask], dim=-1).square().mean()
                         loss = ce + args.z_loss * z
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                model.parameters(), args.grad_clip))
+            check_finite_step(loss.item(), grad_norm, step=step)
             opt.step()
             sched.step()
 
@@ -582,9 +597,10 @@ def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
     else:
         log.warning("RFT: 0 accepted stanzas (pass_rate=0%%); keeping SFT weights unchanged.")
 
+    # Persist the fine-tuned weights before the final evaluation (see src.train).
+    save_checkpoint(out_path, model, opt, sched, args.max_steps)
     after = eval_sft(model, dev_units, args.seq_len, args.batch_size,
                      args.mask_header, args.dtype, device)
-    save_checkpoint(out_path, model, opt, sched, args.max_steps)
     if after["bpb"] < best_bpb or not saved_best:
         best_bpb = after["bpb"]
         save_checkpoint(best_path, model, opt, sched, args.max_steps)
@@ -609,9 +625,7 @@ def _parse_dtype(s: str) -> torch.dtype:
             "fp32": torch.float32}[s.lower()]
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", default="sft", choices=["sft", "rft", "grpo"])
     ap.add_argument("--base-checkpoint", default=None,
@@ -631,6 +645,8 @@ def main() -> None:
     ap.add_argument("--input-layer", default="bits", choices=["bits", "embedding"])
     ap.add_argument("--retention-mode", default="fixed", choices=["fixed", "gated", "delta"])
     ap.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
+    ap.add_argument("--qk-norm-pre-rope", action="store_true",
+                    help="opt-in: apply QK-Norm before RoPE (must match base checkpoint)")
     ap.add_argument("--chunk-size", type=int, default=128)
     ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--dtype", type=_parse_dtype, default=torch.bfloat16)
@@ -647,6 +663,8 @@ def main() -> None:
     ap.add_argument("--z-loss", type=float, default=1e-4)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    ap.add_argument("--muon-gates-adamw", action="store_true",
+                    help="opt-in: with --optimizer muon, train decay_proj/beta_proj with AdamW")
     ap.add_argument("--scheduler", default="cosine", choices=["cosine", "wsd"])
     ap.add_argument("--no-mask-header", dest="mask_header", action="store_false")
     ap.add_argument("--oinak-dropout", type=float, default=0.0,
@@ -676,7 +694,14 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cpu", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
     ckpt_in = args.sft_checkpoint if args.mode in ("rft", "grpo") else args.base_checkpoint
     if not ckpt_in and not args.from_scratch:
@@ -692,7 +717,7 @@ def main() -> None:
         max_seq_len=max(args.seq_len, args.max_gen_bytes + 256),
         use_chunkwise=True, chunk_size=args.chunk_size,
         input_layer=args.input_layer, retention_mode=args.retention_mode,
-        qk_norm=args.qk_norm)
+        qk_norm=args.qk_norm, qk_norm_pre_rope=args.qk_norm_pre_rope)
     model = build_model(cfg).to(device)
     if args.gradient_checkpointing:
         model.gradient_checkpointing = True

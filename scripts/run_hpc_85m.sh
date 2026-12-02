@@ -22,6 +22,7 @@
 #   MAX_STEPS=37000                     BPE_STEPS=30000    SFT_STEPS=4000
 #   SFT_SEQ_LEN=1536 (bytes per packed bertso unit; 512 truncates 44.7% of verse lines)
 #   BATCH_SIZE=16  GRAD_ACCUM=1         CHUNK_SIZE=256     COMPILE=1  USE_FLA=0
+#   QK_NORM_PRE_ROPE=0                  MUON_GATES_ADAMW=0
 #   PEAK_TFLOPS=989 (756 for H100 PCIe) AUTO_RESUME=1      HF_MODEL=HiTZ/Latxa-Qwen3.5-2B
 # ==============================================================================
 set -euo pipefail
@@ -68,6 +69,8 @@ NUM_WORKERS="${NUM_WORKERS:-4}"
 PEAK_TFLOPS="${PEAK_TFLOPS:-989}"
 USE_FLA="${USE_FLA:-0}"
 COMPILE="${COMPILE:-1}"
+QK_NORM_PRE_ROPE="${QK_NORM_PRE_ROPE:-0}"
+MUON_GATES_ADAMW="${MUON_GATES_ADAMW:-0}"
 AUTO_RESUME="${AUTO_RESUME:-1}"
 RUN_HF_EVAL="${RUN_HF_EVAL:-1}"
 HF_MODEL="${HF_MODEL:-HiTZ/Latxa-Qwen3.5-2B}"
@@ -82,6 +85,12 @@ PROMPTS_FILE="${PROMPTS_FILE:-data/eval/bertso_prompts_100.json}"
 EXTRA_FLAGS=()
 if [[ "$USE_FLA" == "1" ]]; then EXTRA_FLAGS+=(--use-fla); fi
 if [[ "$COMPILE" == "1" ]]; then EXTRA_FLAGS+=(--compile); fi
+
+ARCH_FLAGS=()
+if [[ "$QK_NORM_PRE_ROPE" == "1" ]]; then ARCH_FLAGS+=(--qk-norm-pre-rope); fi
+
+OPT_FLAGS=()
+if [[ "$MUON_GATES_ADAMW" == "1" ]]; then OPT_FLAGS+=(--muon-gates-adamw); fi
 
 latest_step_ckpt() {
   local dir="$1"
@@ -130,26 +139,29 @@ EOF
 stage_smoke() {
   require_corpus
   # Same graph as stage_pretrain: chunk size, gradient checkpointing and the
-  # COMPILE / USE_FLA backends (EXTRA_FLAGS), so a failure in those paths is
+  # COMPILE / USE_FLA / ARCH / OPT flags, so a failure in those paths is
   # caught here and not hours into the long run.
-  echo "=== [1/7 SMOKE] Overfit smoke gate ($RETENTION_MODE, bits & embedding, chunk $CHUNK_SIZE, flags: ${EXTRA_FLAGS[*]:-none}) ==="
+  echo "=== [1/7 SMOKE] Overfit smoke gate ($RETENTION_MODE, bits & embedding, chunk $CHUNK_SIZE, flags: ${EXTRA_FLAGS[*]:-none} ${ARCH_FLAGS[*]:-} ${OPT_FLAGS[*]:-}) ==="
   "$PY" scripts/overfit_smoke.py \
     --corpus-path "$CORPUS_DIR/corpus_train.bin" \
     --retention-mode "$RETENTION_MODE" --optimizer "$OPTIMIZER" \
     --chunk-size "$CHUNK_SIZE" --gradient-checkpointing \
-    --steps 50 --batch-size 4 --seq-len 2048 --input-layer bits "${EXTRA_FLAGS[@]}"
+    --steps 50 --batch-size 4 --seq-len 2048 --input-layer bits \
+    ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"}
   "$PY" scripts/overfit_smoke.py \
     --corpus-path "$CORPUS_DIR/corpus_train.bin" \
     --retention-mode "$RETENTION_MODE" --optimizer "$OPTIMIZER" \
     --chunk-size "$CHUNK_SIZE" --gradient-checkpointing \
-    --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding "${EXTRA_FLAGS[@]}"
+    --steps 50 --batch-size 4 --seq-len 2048 --input-layer embedding \
+    ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"}
 }
 
 stage_mfu() {
   echo "=== [2/7 MFU] Chunk-size throughput probe ($RETENTION_MODE) ==="
   "$PY" scripts/mfu_probe.py \
     --chunks 64,256,512,1024 --batch-size "$BATCH_SIZE" --seq-len 16384 \
-    --peak-tflops "$PEAK_TFLOPS" --retention-mode "$RETENTION_MODE" "${EXTRA_FLAGS[@]}"
+    --peak-tflops "$PEAK_TFLOPS" --retention-mode "$RETENTION_MODE" \
+    ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
 }
 
 stage_ab() {
@@ -162,7 +174,8 @@ stage_ab() {
     --optimizer "$OPTIMIZER" --scheduler "$SCHEDULER" \
     --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096 \
     --batch-size "$BATCH_SIZE" --grad-accum "$GRAD_ACCUM" --chunk-size "$CHUNK_SIZE" \
-    --out-dir "$OUT_ROOT/ab" "${ab_flags[@]}"
+    --out-dir "$OUT_ROOT/ab" \
+    ${ab_flags[@]+"${ab_flags[@]}"} ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"}
 }
 
 stage_pretrain() {
@@ -194,7 +207,7 @@ stage_pretrain() {
     --gradient-checkpointing \
     --eval-every 1000 --checkpoint-every 2000 \
     --checkpoint-dir "$BASE_CKPT_DIR" \
-    "${EXTRA_FLAGS[@]}" "${resume_flags[@]}"
+    ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"} ${resume_flags[@]+"${resume_flags[@]}"}
 }
 
 stage_bpe() {
@@ -229,7 +242,7 @@ stage_bpe() {
     --max-steps "$BPE_STEPS" --warmup-steps "$WARMUP_STEPS" \
     --batch-size "$BATCH_SIZE" --grad-accum "$GRAD_ACCUM" \
     --gradient-checkpointing --eval-every 1000 --checkpoint-every 2000 \
-    --checkpoint-dir "$BPE_CKPT_DIR" "${resume_flags[@]}"
+    --checkpoint-dir "$BPE_CKPT_DIR" ${resume_flags[@]+"${resume_flags[@]}"}
 }
 
 stage_sft() {
@@ -247,7 +260,8 @@ stage_sft() {
     --seq-len "$SFT_SEQ_LEN" --chunk-size "$CHUNK_SIZE" --batch-size 16 \
     --max-steps "$SFT_STEPS" --warmup-steps 150 --lr 2e-4 \
     --oinak-dropout 0.2 --log-every 100 --eval-every 500 \
-    --out-dir "$BERTSO_CKPT_DIR"
+    --out-dir "$BERTSO_CKPT_DIR" \
+    ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} ${OPT_FLAGS[@]+"${OPT_FLAGS[@]}"}
 }
 
 stage_eval() {
@@ -261,7 +275,8 @@ stage_eval() {
       --checkpoint "$BERTSO_CKPT_DIR/bertso_sft_best.pt" \
       --retention-mode "$RETENTION_MODE" \
       --prompts-file "$PROMPTS_FILE" --modes pure,oinak,hybrid --candidates 16 \
-      --json-out "$OUT_ROOT/eval/suite_85m_sft_100p_k16.json"
+      --json-out "$OUT_ROOT/eval/suite_85m_sft_100p_k16.json" \
+      ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
   else
     echo "WARN: $BERTSO_CKPT_DIR/bertso_sft_best.pt not found; skipping RETNET-EUS bertso suite."
   fi

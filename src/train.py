@@ -676,10 +676,10 @@ def parse_args(argv: list[str] | None = None) -> TrainingConfig:
     p.add_argument("--chunk-size", type=int, default=64)
     p.add_argument("--no-qk-norm", dest="qk_norm", action="store_false")
     p.add_argument("--qk-norm-pre-rope", action="store_true",
-                   help="EXPERIMENTAL (A/B only): apply QK-Norm before RoPE. "
-                        "Uses different parameter names, so finetune/eval/"
-                        "generate scripts (which do not expose this flag) "
-                        "refuse such a checkpoint instead of misloading it")
+                   help="opt-in: apply QK-Norm before RoPE to preserve relative "
+                        "shift invariance. Uses distinct parameter names "
+                        "(q_norm_pre/k_norm_pre), so downstream scripts must "
+                        "pass the same flag (strict load rejects mismatches)")
     p.add_argument("--retention-mode", default="fixed",
                    choices=["fixed", "gated", "delta"],
                    help="fixed=RetNet gamma_h | gated=GLA | delta=Gated DeltaNet")

@@ -1047,3 +1047,91 @@ def test_run_sft_does_not_warn_when_units_fit(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="scripts.finetune_bertsos"):
         run_sft(args, _tiny_sft_model(), torch.device("cpu"))
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_make_sft_batch_dynamic_padding_matches_full_seq_len_loss():
+    """Dynamic batch padding trims trailing -100 pads with identical causal loss."""
+    import torch
+    import torch.nn.functional as F
+    from scripts.finetune_bertsos import make_sft_batch
+
+    u_short = b"[GAIA: a]\n[BERTSOA]\nlerro bat\n"
+    u_mid = b"[GAIA: a]\n[BERTSOA]\nlerro bat\nlerro bi gehiago\n"
+    seq_len = 128
+    x_dyn, y_dyn = make_sft_batch([u_short, u_mid], [0, 1], seq_len=seq_len)
+    assert x_dyn.shape == (2, len(u_mid) - 1)
+    assert x_dyn.shape[1] < seq_len
+
+    # Compare against manually full-padded [B, seq_len] tensors
+    x_full = torch.full((2, seq_len), 10, dtype=torch.uint8)
+    y_full = torch.full((2, seq_len), -100, dtype=torch.long)
+    x_full[:, :x_dyn.shape[1]] = x_dyn
+    y_full[:, :y_dyn.shape[1]] = y_dyn
+
+    model = _tiny_sft_model().eval()
+    with torch.no_grad():
+        l_dyn = F.cross_entropy(model(x_dyn).reshape(-1, 256).float(),
+                                y_dyn.reshape(-1), ignore_index=-100)
+        l_full = F.cross_entropy(model(x_full).reshape(-1, 256).float(),
+                                 y_full.reshape(-1), ignore_index=-100)
+    assert abs(l_dyn.item() - l_full.item()) < 1e-6
+
+
+def test_rft_aborts_on_non_finite_loss_and_saves_before_final_eval(tmp_path, monkeypatch):
+    """run_rft mirrors run_sft fail-safes: abort on NaN, save before final eval."""
+    import pytest
+    import torch
+    import scripts.finetune_bertsos as fb
+
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[2] * 40)
+    fake_rollout = {
+        "is_valid_bertso": True,
+        "reward": 9.0,
+        "lines": ["lerro bat", "lerro bi"],
+        "text": "lerro bat\nlerro bi",
+    }
+    monkeypatch.setattr(fb, "generate_guided_bertso", lambda *a, **k: fake_rollout)
+
+    rft_extra = dict(rft_samples=2, rft_candidates=2, rft_min_reward=6.0,
+                     rft_allow_invalid=False, temperature=0.8)
+
+    # 1. NaN loss aborts before optimizer.step() and writes no checkpoint
+    args_nan = _sft_args(tmp_path / "nan", bin_path, man_path, **rft_extra)
+    m_nan = _tiny_sft_model()
+    with torch.no_grad():
+        m_nan.head.weight.fill_(float("nan"))
+    with pytest.raises(FloatingPointError, match="step 1"):
+        fb.run_rft(args_nan, m_nan, torch.device("cpu"))
+    assert not list(Path(args_nan.out_dir).glob("*.pt"))
+
+    # 2. Final checkpoint is persisted before the final eval_sft
+    args_ok = _sft_args(tmp_path / "ok", bin_path, man_path, **rft_extra)
+    real_eval = fb.eval_sft
+    calls = {"n": 0}
+
+    def _boom_eval(*a, **k):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("rft dev eval exploded")
+        return real_eval(*a, **k)
+
+    monkeypatch.setattr(fb, "eval_sft", _boom_eval)
+    with pytest.raises(RuntimeError, match="rft dev eval exploded"):
+        fb.run_rft(args_ok, _tiny_sft_model(), torch.device("cpu"))
+    assert (Path(args_ok.out_dir) / "bertso_rft.pt").exists()
+
+
+def test_downstream_bertso_clis_expose_arch_opt_in_flags():
+    """finetune/eval/generate scripts accept --qk-norm-pre-rope (and muon gates for finetune), default False."""
+    from scripts.eval_bertso_suite import build_arg_parser as eval_parser
+    from scripts.finetune_bertsos import build_arg_parser as ft_parser
+    from scripts.generate_bertso import build_arg_parser as gen_parser
+
+    ft_def = ft_parser().parse_args([])
+    assert ft_def.qk_norm_pre_rope is False and ft_def.muon_gates_adamw is False
+    ft_on = ft_parser().parse_args(["--qk-norm-pre-rope", "--muon-gates-adamw"])
+    assert ft_on.qk_norm_pre_rope is True and ft_on.muon_gates_adamw is True
+
+    for parser_fn in (eval_parser, gen_parser):
+        assert parser_fn().parse_args([]).qk_norm_pre_rope is False
+        assert parser_fn().parse_args(["--qk-norm-pre-rope"]).qk_norm_pre_rope is True
