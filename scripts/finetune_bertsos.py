@@ -143,18 +143,20 @@ def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
     to padding to ``seq_len``).
     """
     B = len(indices)
+    raw_chunks: list[bytes] = []
     chunks: list[bytes] = []
     for idx in indices:
         raw_chunk = units[idx]
         if oinak_dropout > 0.0 and rng is not None and rng.random() < oinak_dropout:
             raw_chunk = _strip_oinak_line(raw_chunk)
+        raw_chunks.append(raw_chunk)
         chunks.append(raw_chunk[:seq_len + 1])
 
     batch_len = max(1, max((len(c) - 1 for c in chunks), default=1))
     x = torch.full((B, batch_len), 10, dtype=torch.uint8)     # pad '\n'
     y = torch.full((B, batch_len), -100, dtype=torch.long)
 
-    for b, chunk in enumerate(chunks):
+    for b, (raw_chunk, chunk) in enumerate(zip(raw_chunks, chunks)):
         n = len(chunk) - 1
         if n <= 0:
             continue
@@ -162,9 +164,12 @@ def make_sft_batch(units: list[bytes], indices: list[int], seq_len: int,
         x[b, :n] = torch.tensor(arr[:-1], dtype=torch.uint8)
         targets = torch.tensor(arr[1:], dtype=torch.long)
         if mask_header:
+            # Search the *untruncated* unit so a header longer than seq_len
+            # still masks all truncated header bytes instead of leaking them
+            # into the loss as unmasked targets.
             mask_until = 0
             for marker in _MASK_MARKERS:
-                pos = chunk.find(marker)
+                pos = raw_chunk.find(marker)
                 if pos != -1:
                     # predict starting at [OINAK: or right after [BERTSOA]\n
                     mask_until = pos if marker == b"[OINAK:" else pos + len(marker)
@@ -294,6 +299,10 @@ def run_sft(args, model: RetNetModel, device: torch.device) -> dict:
         x, y = make_sft_batch(
             train_units, idxs, args.seq_len, args.mask_header,
             oinak_dropout=args.oinak_dropout, rng=rng)
+        if not (y != -100).any():
+            log.warning("SFT step %d: all targets masked (header > seq_len=%d); "
+                        "skipping update", step, args.seq_len)
+            continue
         x, y = x.to(device), y.to(device)
         with _amp_ctx(device, args.dtype):
             logits = model(x)
@@ -564,6 +573,10 @@ def run_rft(args, model: RetNetModel, device: torch.device) -> dict:
                           for _ in range(n_gold)]
             mix = rft_batch + gold_batch
             x, y = make_sft_batch(mix, list(range(len(mix))), args.seq_len, args.mask_header)
+            if not (y != -100).any():
+                log.warning("RFT step %d: all targets masked (header > seq_len=%d); "
+                            "skipping update", step, args.seq_len)
+                continue
             x, y = x.to(device), y.to(device)
             with _amp_ctx(device, args.dtype):
                 logits = model(x)

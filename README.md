@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-270%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-274%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -49,7 +49,17 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
      - `--retention-mode gated`: **GLA** data-dependent decay initialized at $\gamma_h$;
      - `--retention-mode delta`: **Gated DeltaNet** (unit L2-normalized Q/K + data-dependent decay $\alpha_t$ + delta-rule write gate $\beta_t$, exact WY chunkwise solve + optional `fla.ops.gated_delta_rule`).
      All execution forms (**parallel/WY chunkwise**, **recurrent**, and **O(1) incremental `step_recurrent`**) are verified mathematically equivalent (`max_err < 1e-4` in fp32).
-   - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O and 1D norms) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
+   - **Precision & Optimization (`src/train.py`, `src/optim.py`):** fp32 master weights + `autocast(bf16)`, fp32 recurrent state `s`, RoPE, RMSNorm/GroupNorm, and `cross_entropy`; `z-loss` (`1e-4`); **Muon hybrid** (pure-PyTorch Newton-Schulz on hidden 2D matrices + AdamW on I/O, 1D norms, and optionally `--muon-gates-adamw` for `decay_proj`/`beta_proj`) or `AdamW`; **WSD** (*Warmup-Stable-Decay*) or `Cosine`; `gradient_checkpointing`, `--compile`, and optional Triton `flash-linear-attention` (`--use-fla`) hook.
+   - **Pre-H100 5M GLA A/B (2 seeds × 2,000 steps on `latxa_open` at `L=512`, evaluated on common `seed=0` stratified dev windows):**
+
+     | Arm | Dev bpb @ 512 B (mean) | Dev bpb @ 2048 B (mean) | Dev bpb @ 4096 B (mean) | Δ vs. `base` (512 / 2048 / 4096) |
+     |---|---:|---:|---:|---:|
+     | `base` (post-RoPE QK-Norm, gates on Muon) | 1.6784 | 1.6244 | 1.6334 | — |
+     | `--qk-norm-pre-rope` | 1.6797 | 1.6243 | 1.6260 | +0.0013 / −0.0001 / −0.0074 |
+     | `--muon-gates-adamw` | **1.6647** | **1.6092** | **1.6098** | **−0.0138 / −0.0152 / −0.0236** |
+     | **`--qk-norm-pre-rope --muon-gates-adamw`** | **1.6681** | **1.6128** | **1.6128** | **−0.0103 / −0.0117 / −0.0207** |
+
+     Moving the zero-init gate projections (`decay_proj`/`beta_proj`) to AdamW yields disjoint improvements across both seeds, all 4 strata, and all lengths; combining it with pre-RoPE QK-Norm preserves exact RoPE relative shift-invariance with `0.0000` bpb degradation from `2048 → 4096` bytes. `scripts/run_hpc_85m.sh` defaults to `QK_NORM_PRE_ROPE=1` and `MUON_GATES_ADAMW=1` for 85M runs (Python CLIs keep `False` by default for backwards compatibility with older 5.3M checkpoints).
    - **Fair & External Evaluation:** `StratifiedDevEvaluator` (`src/evalstrat.py`), `StratifiedBPEDevEvaluator` (`src/bpe_baseline.py`), and `scripts/eval_hf_bpb.py` compare our byte-level models, our matched 32k BPE baseline, and external pretrained upper bounds (e.g., `HiTZ/Latxa-Qwen3.5-2B`) in exact UTF-8 **`bits/byte`** on identical stratified `corpus_dev.bin` windows.
 
 4. **Bertsolaritza (Phase 3 — Calibrated Verifier, Pure-vs-Hybrid Suite & 5.3M Validation):**
@@ -57,21 +67,20 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
    - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,512 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, mis-tagged single-word verse lines restored, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT** (with optional `--oinak-dropout`), **RFT / STaR**, and optional **GRPO**.
    - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
    - **O(1) State-Cloning Guided Decoding & Byte-Level Rhyme Trie:** Because the full recurrent state is only **~2.4 MB** at 85M (12 layers × 12 heads × 64×64 fp32 = 2,359,296 bytes, constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, selects the strongest rhyming/potto-free `[OINAK]` prefix in one `B=K` batch, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent`, and constrains closing words of rhyming lines through an exact-syllable, potto-free byte-level rhyme trie (`RhymeLexicon`, built train-only from `bertsos_manifest.jsonl`, zero dev leakage) while ranking fluency under unmasked LM log-probabilities. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
-   - **Preliminary 5.3M prototype (SFT checkpoint, `dev_bpb` 3.03 → 1.44; 100 held-out prompts, `K=8, T=0.85`):**
+   - **5.3M prototype (post-fix SFT at `seq_len=1536`, `dev_bpb` 3.10 → 1.39; single unified 100 held-out prompt report, `K=8, T=0.85`):**
 
      | Decoding Mode | Valid (relaxed) | Strict valid | Syllable acc. | Valid rhyme (rich) | Potto | `distinct-3` | `uniq_rhyme` | Latency |
      |---|---:|---:|---:|---:|---:|---:|---:|---:|
-     | Pure LM | 0.0 % | 0.0 % | 27.3 % | 1.0 % (0.0 %) | 3.0 % | 0.994 | 0.815 | 10.6 s |
-     | LM + `[OINAK]` only | 0.0 % | 0.0 % | 46.3 % | 5.0 % (3.0 %) | 9.0 % | 0.993 | 0.759 | 10.4 s |
-     | Hybrid O(1) (no trie) | 13.0 % | 2.0 % | 92.4 % | 18.0 % (3.0 %) | 0.0 % | 0.979 | 0.780 | 9.4 s |
-     | **Hybrid O(1) + Guided `[OINAK]` + Rhyme Trie** | **100.0 %** | **99.0 %** | **99.9 %** | **100.0 % (90.0 %)** | **0.0 %** | **0.985** | **0.882** | **7.2 s** |
+     | Pure LM | 0.0 % | 0.0 % | 13.2 % | 3.0 % (1.0 %) | 0.0 % | 0.998 | 0.873 | 9.9 s |
+     | LM + `[OINAK]` only | 1.0 % | 0.0 % | 32.1 % | 27.0 % (19.0 %) | 22.0 % | 0.994 | 0.849 | 10.2 s |
+     | **Hybrid O(1) + Guided `[OINAK]` + Rhyme Trie** | **100.0 %** | **88.0 %** | **98.7 %** | **100.0 % (81.0 %)** | **0.0 %** | **0.976** | **0.853** | **8.7 s** |
 
-     **How to read this table (pre-fix numbers, to be regenerated):**
-     - *Training:* this checkpoint was fine-tuned with `--seq-len 512`; measured on the current pack, that setting never supervises 44.7 % of the verse lines nor the closing `<|endoftext|>` of 69 % of the stanzas (fixed: the default is now 1536 and `finetune_bertsos.py` logs any truncation). The checkpoint also predates the current pack, and rows 1–3 come from a different report (`suite_5m_sft_newpack_100p_k8.json`, which stores no strict-validity field) than the last row (`suite_5m_sft_newpack_trie_100p_k8.json`; re-scoring its stored texts with the current verifier gives 100 % / 99 % / 89 % rich).
-     - *Metric:* the hybrid decoder selects candidates with the same deterministic verifier that produces these scores, so 100 % / 99 % measures **constrained-search success under that verifier**, not independently judged prosody. The pure and `[OINAK]` rows draw one sample, while the hybrid picks among $K$ candidates per line (a best-of-$K$ reranked pure-LM baseline is still missing).
+     **How to read this table:**
+     - *Training:* fine-tuned on the current 49,512-stanza pack at `--seq-len 1536` (which cuts dev bpb @ 1536 from `1.526` to `1.391` vs. the older `--seq-len 512` checkpoint and lifts unguided `LM + [OINAK]` rhyme from `5.0 %` to `27.0 %`, rich `3.0 % → 19.0 %`). This local prototype ran from the 512 B base without `--oinak-dropout 0.2` (hence lower `Pure LM` scores; `scripts/run_hpc_85m.sh` passes `--oinak-dropout 0.2`).
+     - *Metric:* the hybrid decoder selects candidates with the same deterministic verifier that produces these scores, so 100 % / 88 % measures **constrained-search success under that verifier**, not independently judged prosody. The pure and `[OINAK]` rows draw one sample, while the hybrid picks among $K$ candidates per line (a best-of-$K$ reranked pure-LM baseline is still missing).
      - *Prompts:* the 100 prompts are held out by document `id`, but successive decoder versions were scored on this same set (`data/eval/suite_5m_*.json`), so it is not an untouched test set, and 16 of the 100 `[GAIA]` strings also occur verbatim in training stanzas.
 
-     Formal prosody (meter, 2-vowel rich rhyme, zero potto) is enforced at the decoder level without sacrificing lexical/rhyme diversity (`unique_stanza = 1.0`, `mean_jaccard = 0.059`); semantic fluency and topic coherence are now the primary reason to scale from 5.3M to **85M on 1× H100** over `latxa_open`. RFT/STaR (`run_rft` now strictly requires `is_valid_bertso`) and GRPO remain opt-in. Reports: `data/eval/suite_5m_*.json`.
+     Formal prosody (meter, 2-vowel rich rhyme, zero potto) is enforced at the decoder level without sacrificing lexical/rhyme diversity (`unique_stanza = 1.0`, `mean_jaccard = 0.067`); semantic fluency and topic coherence are now the primary reason to scale from 5.3M to **85M on 1× H100** over `latxa_open`. RFT/STaR (`run_rft` strictly requires `is_valid_bertso`) and GRPO remain opt-in.
 
 ---
 
@@ -102,7 +111,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (270 offline tests, no corpus or network needed)
+### 2. Verification & Tests (274 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -144,25 +153,26 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 
 ```bash
 # 1. Overfit smoke gate (both input-layer arms on latxa_open; same graph as step 4:
-#    chunk size, gradient checkpointing, --compile, plus --use-fla if step 4 uses it)
+#    chunk size, gradient checkpointing, --compile, pre-RoPE QK-Norm, gates on AdamW, plus --use-fla if step 4 uses it)
 .venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
-    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 \
-    --chunk-size 256 --gradient-checkpointing --compile
+    --retention-mode gated --optimizer muon --qk-norm-pre-rope --muon-gates-adamw \
+    --steps 50 --batch-size 4 --seq-len 2048 --chunk-size 256 --gradient-checkpointing --compile
 .venv/bin/python scripts/overfit_smoke.py --corpus-path data/corpus/latxa_open/corpus_train.bin \
-    --retention-mode gated --optimizer muon --steps 50 --batch-size 4 --seq-len 2048 \
-    --chunk-size 256 --gradient-checkpointing --compile --input-layer embedding
+    --retention-mode gated --optimizer muon --qk-norm-pre-rope --muon-gates-adamw \
+    --steps 50 --batch-size 4 --seq-len 2048 --chunk-size 256 --gradient-checkpointing --compile --input-layer embedding
 
 # 2. Chunk-size MFU benchmark on H100 (pick fastest chunk; optionally add --use-fla)
 .venv/bin/python scripts/mfu_probe.py --chunks 64,256,512,1024 --batch-size 16 --seq-len 16384 \
-    --peak-tflops 989 --retention-mode gated --compile
+    --peak-tflops 989 --retention-mode gated --qk-norm-pre-rope --compile
 
 # 3. Paired A/B ablation (BitLevelProjection vs nn.Embedding, 2 seeds x 2000 steps)
 .venv/bin/python scripts/ab_input_layer.py --corpus-dir data/corpus/latxa_open \
-    --retention-mode gated --optimizer muon --scheduler wsd \
+    --retention-mode gated --optimizer muon --scheduler wsd --qk-norm-pre-rope --muon-gates-adamw \
     --steps 2000 --eval-every 250 --seeds 0,1 --seq-len 4096 --batch-size 16 --grad-accum 1
 
 # 4. Main GLA training run (~2.5 epochs = 37,000 steps at 262 KB/step over 3.835 GB latxa_open)
 .venv/bin/python scripts/train.py --retention-mode gated --optimizer muon --scheduler wsd \
+    --qk-norm-pre-rope --muon-gates-adamw \
     --corpus-path data/corpus/latxa_open/corpus_train.bin \
     --manifest-path data/corpus/latxa_open/manifest_train.jsonl \
     --dev-corpus-path data/corpus/latxa_open/corpus_dev.bin \
@@ -185,17 +195,17 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
     --max-steps 30000 --warmup-steps 1000 --batch-size 16 --grad-accum 1 \
     --gradient-checkpointing --checkpoint-dir data/hpc_85m_bpe
 
-# 6. Phase 3 Bertsolaritza SFT at 85M (matching --retention-mode; --oinak-dropout 0.2 keeps pure prompts in-distribution)
+# 6. Phase 3 Bertsolaritza SFT at 85M (matching --retention-mode and --qk-norm-pre-rope; --oinak-dropout 0.2 keeps pure prompts in-distribution)
 .venv/bin/python scripts/pack_bertsos.py
 .venv/bin/python scripts/finetune_bertsos.py --mode sft \
     --base-checkpoint data/hpc_85m_gated/base/final.pt --retention-mode gated \
-    --optimizer muon --scheduler wsd --seq-len 1536 --chunk-size 256 \
-    --batch-size 16 --max-steps 4000 --warmup-steps 150 --lr 2e-4 \
+    --qk-norm-pre-rope --optimizer muon --muon-gates-adamw --scheduler wsd \
+    --seq-len 1536 --chunk-size 256 --batch-size 16 --max-steps 4000 --warmup-steps 150 --lr 2e-4 \
     --oinak-dropout 0.2 --out-dir data/hpc_85m_gated/bertso
 
-# 7. Phase 3 Pure-vs-Hybrid evaluation (matching --retention-mode) & external HF upper bound (Latxa-Qwen3.5-2B)
+# 7. Phase 3 Pure-vs-Hybrid evaluation (matching --retention-mode and --qk-norm-pre-rope) & external HF upper bound (Latxa-Qwen3.5-2B)
 .venv/bin/python scripts/eval_bertso_suite.py \
-    --checkpoint data/hpc_85m_gated/bertso/bertso_sft_best.pt --retention-mode gated \
+    --checkpoint data/hpc_85m_gated/bertso/bertso_sft_best.pt --retention-mode gated --qk-norm-pre-rope \
     --prompts-file data/eval/bertso_prompts_100.json --modes pure,oinak,hybrid --candidates 16 \
     --json-out data/hpc_85m_gated/eval/suite_85m_sft_100p_k16.json
 .venv/bin/python scripts/eval_hf_bpb.py --model HiTZ/Latxa-Qwen3.5-2B \
@@ -240,7 +250,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 270 offline pytest unit & regression tests
+└── tests/                       # 274 offline pytest unit & regression tests
 ```
 
 ---

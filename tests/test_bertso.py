@@ -1135,3 +1135,21 @@ def test_downstream_bertso_clis_expose_arch_opt_in_flags():
     for parser_fn in (eval_parser, gen_parser):
         assert parser_fn().parse_args([]).qk_norm_pre_rope is False
         assert parser_fn().parse_args(["--qk-norm-pre-rope"]).qk_norm_pre_rope is True
+
+
+def test_make_sft_batch_masks_header_even_when_truncated_before_marker(tmp_path):
+    """A header longer than seq_len must be fully masked (-100), never leaked into loss."""
+    import torch
+    from scripts.finetune_bertsos import make_sft_batch, run_sft
+
+    long_hdr = b"[NEURRIA: zortziko_handia]\n[GAIA: " + b"a" * 200 + b"]\n[BERTSOA]\nlerro bat\n"
+    x, y = make_sft_batch([long_hdr], [0], seq_len=64, mask_header=True)
+    assert x.shape == (1, 64)
+    assert (y == -100).all(), "truncated header bytes must stay masked (-100)"
+
+    # run_sft skips all-masked batches cleanly instead of crashing on 0/0 NaN CE
+    bin_path, man_path = _synthetic_sft_env(tmp_path, bodies=[2] * 20, header_pad=200)
+    args = _sft_args(tmp_path, bin_path, man_path, seq_len=64, max_steps=2)
+    res = run_sft(args, _tiny_sft_model(), torch.device("cpu"))
+    assert res["steps"] == 2
+    assert (Path(args.out_dir) / "bertso_sft.pt").exists()

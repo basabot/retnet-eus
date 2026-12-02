@@ -22,7 +22,7 @@
 #   MAX_STEPS=37000                     BPE_STEPS=30000    SFT_STEPS=4000
 #   SFT_SEQ_LEN=1536 (bytes per packed bertso unit; 512 truncates 44.7% of verse lines)
 #   BATCH_SIZE=16  GRAD_ACCUM=1         CHUNK_SIZE=256     COMPILE=1  USE_FLA=0
-#   QK_NORM_PRE_ROPE=0                  MUON_GATES_ADAMW=0
+#   QK_NORM_PRE_ROPE=1                  MUON_GATES_ADAMW=1
 #   PEAK_TFLOPS=989 (756 for H100 PCIe) AUTO_RESUME=1      HF_MODEL=HiTZ/Latxa-Qwen3.5-2B
 # ==============================================================================
 set -euo pipefail
@@ -69,8 +69,11 @@ NUM_WORKERS="${NUM_WORKERS:-4}"
 PEAK_TFLOPS="${PEAK_TFLOPS:-989}"
 USE_FLA="${USE_FLA:-0}"
 COMPILE="${COMPILE:-1}"
-QK_NORM_PRE_ROPE="${QK_NORM_PRE_ROPE:-0}"
-MUON_GATES_ADAMW="${MUON_GATES_ADAMW:-0}"
+# Pre-H100 5M A/B (2 seeds x 2k steps): MUON_GATES_ADAMW=1 improves dev bpb by
+# -0.014..-0.024 across L=512..4096; QK_NORM_PRE_ROPE=1 preserves exact RoPE
+# shift invariance with 0.0000 bpb degradation from 2048 -> 4096.
+QK_NORM_PRE_ROPE="${QK_NORM_PRE_ROPE:-1}"
+MUON_GATES_ADAMW="${MUON_GATES_ADAMW:-1}"
 AUTO_RESUME="${AUTO_RESUME:-1}"
 RUN_HF_EVAL="${RUN_HF_EVAL:-1}"
 HF_MODEL="${HF_MODEL:-HiTZ/Latxa-Qwen3.5-2B}"
