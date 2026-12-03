@@ -1153,3 +1153,171 @@ def test_make_sft_batch_masks_header_even_when_truncated_before_marker(tmp_path)
     res = run_sft(args, _tiny_sft_model(), torch.device("cpu"))
     assert res["steps"] == 2
     assert (Path(args.out_dir) / "bertso_sft.pt").exists()
+
+
+def test_capa_a_cesura_morph_potto_suffixal_rhyme_and_stanza_tiers(tmp_path):
+    """Capa A: cesura 5+5, morphological potto, suffixal rhyme, and per-stanza [KALITATEA]."""
+    from src.bertso_eval import (
+        check_morphological_potto,
+        classify_stanza_quality,
+        has_cesura,
+        is_suffixal_rhyme,
+        stanza_repetition_ratio,
+    )
+
+    # 1. Cesura 5+5 on 10-syllable odd lines
+    assert has_cesura("Lagun zaharrak bildu dira gaur") is True
+    assert has_cesura("gazte denborak gogoan hartuz") is True
+    assert has_cesura("baina plazak deitzen gaitu berriz") is False  # splits 'deitzen' across 5
+
+    # 2. Morphological potto catches stem reuse without false positives on kontra/ondoren
+    assert check_morphological_potto(["etxea", "etxean", "kalea", "bidea"]) is True
+    assert check_morphological_potto(["dauka", "luke", "dabillen", "daukan"]) is True
+    assert check_morphological_potto(["konta", "kontra", "bota", "ta"]) is False
+    assert check_morphological_potto(["ondoen", "ondoren", "lehen", "hemen"]) is False
+
+    # 3. Suffixal rhyme detects uniform grammatical endings while preserving lexical rich rhyme
+    assert is_suffixal_rhyme(["pensatzen", "kantatzen", "adoratzen", "kontsolatzen"]) is True
+    assert is_suffixal_rhyme(["trajean", "gorputzean", "okotzean", "ortzean"]) is True
+    assert is_suffixal_rhyme(["kantari", "dantzari", "gidari", "zaindari"]) is False
+    assert is_suffixal_rhyme(["garia", "harria", "herria", "argia"]) is False
+
+    # 4. Intra-stanza repetition
+    assert stanza_repetition_ratio(_ZH) <= 0.15
+    repetitive = ["mendia mendia mendia mendia"] * 4
+    assert stanza_repetition_ratio(repetitive) > 0.5
+
+    # 5. Per-stanza classification: tier 1 (clean 8/8), tier 2 (9-syl or suffixal), tier 3 (potto)
+    zh_exact = list(_ZH)
+    zh_exact[6] = "baina plazak deitzen gaitu berriz"  # 10 syllables (line 7 of _ZH is 9-syl)
+    q1 = classify_stanza_quality(zh_exact, meter_key="zortziko_handia")
+    assert q1["tier"] == "1" and q1["cesura_ratio"] >= 0.75
+    assert classify_stanza_quality(_ZH, meter_key="zortziko_handia")["tier"] == "2"
+
+    suffixal_stanza = [
+        "Lagun zaharrak bildu dira gaur",
+        "plazan gogotik kantatzen,",
+        "gazte denborak gogoan hartuz",
+        "elkarrekin gaur dantzatzen,",
+        "urteak joan dira eta orain",
+        "istorioak kontatzen,",
+        "baina bihotzak beti jarraitzen",
+        "du euskarari lotzen.",
+    ]
+    q2 = classify_stanza_quality(suffixal_stanza, meter_key="zortziko_handia")
+    assert q2["tier"] == "2" and q2["suffixal_rhyme"] is True
+
+    potto_stanza = list(zh_exact)
+    potto_stanza[7] = "elkarren lagun kantari."
+    q3 = classify_stanza_quality(potto_stanza, meter_key="zortziko_handia")
+    assert q3["tier"] == "3" and "potto" in q3["reasons"]
+
+    # 6. pack_bertsos assigns [KALITATEA] per stanza (even inside the same BDB document with [GAIA])
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text(json.dumps({
+        "id": "https://bdb/mix",
+        "egilea": "Bertsolari",
+        "neurria": _ZH_NEURRIA,
+        "gaia": "Aspaldiko lagunak plazan elkartu zarete.",
+        "quality_tier": "3",  # document-level label must be overridden per stanza
+        "testua": "\n".join(zh_exact) + "\n\n" + "\n".join(potto_stanza),
+    }) + "\n", encoding="utf-8")
+    out_bin, out_man = tmp_path / "o.bin", tmp_path / "m.jsonl"
+    stats = pack_bertsos(str(raw), str(out_bin), str(out_man))
+    recs = [json.loads(ln) for ln in out_man.read_text(encoding="utf-8").splitlines()]
+    assert [r["tier"] for r in recs] == ["1", "3"]
+    assert stats["tier_counts"] == {"1": 1, "2": 0, "3": 1}
+    blob = out_bin.read_bytes().decode("utf-8")
+    assert "[KALITATEA: 1]\n[EGILEA: Bertsolari]" in blob
+    assert "[KALITATEA: 3]\n[EGILEA: Bertsolari]" in blob
+
+
+def test_capa_a_reward_and_aggregate_penalize_suffixal_and_morph_potto():
+    """compute_bertso_reward + aggregate_bertso_results expose cesura, morph_potto & suffixal_rhyme."""
+    from src.bertso_decode import compute_bertso_reward
+    from src.bertso_eval import aggregate_bertso_results
+
+    zh_exact = list(_ZH)
+    zh_exact[6] = "baina plazak deitzen gaitu berriz"
+    r_clean = compute_bertso_reward("\n".join(zh_exact), meter="zortziko_handia")
+    assert r_clean["cesura_acc"] == 0.75
+    assert r_clean["morph_potto"] is False
+    assert r_clean["suffixal_rhyme"] is False
+
+    # Same 8/8 meter + rich rhyme, but purely grammatical -tzen suffixal rhyme
+    suf_lines = [
+        "Lagun zaharrak bildu dira gaur",
+        "plazan gogotik kantatzen,",
+        "gazte denborak gogoan hartuz",
+        "elkarrekin gaur dantzatzen,",
+        "urteak joan dira eta orain",
+        "istorioak kontatzen,",
+        "baina plazak deitzen gaitu berriz",
+        "elkarri gaur laguntzen.",
+    ]
+    r_suf = compute_bertso_reward("\n".join(suf_lines), meter="zortziko_handia")
+    assert r_suf["suffixal_rhyme"] is True
+    assert r_suf["reward"] < r_clean["reward"]
+
+    # Non-exact morphological potto (dauka / daukan) must score below clean
+    mp_lines = [
+        "Lagun zaharrak bildu dira gaur",
+        "bihotzak indar hau dauka,",
+        "gazte denborak gogoan hartuz",
+        "aurrera egiteko gauza,",
+        "urteak joan dira eta orain",
+        "gogoan beti nik daukan,",
+        "baina plazak deitzen gaitu berriz",
+        "mundu hau ez da hain laua.",
+    ]
+    r_mp = compute_bertso_reward("\n".join(mp_lines), meter="zortziko_handia")
+    assert r_mp["morph_potto"] is True and r_mp["has_potto"] is False
+
+    agg = aggregate_bertso_results([
+        {"meter": "zortziko_handia", "text": "\n".join(zh_exact), **r_clean},
+        {"meter": "zortziko_handia", "text": "\n".join(suf_lines), **r_suf},
+    ])
+    assert agg["mean_cesura_acc"] == 0.75
+    assert agg["suffixal_rhyme_rate"] == 0.5
+    assert agg["morph_potto_rate"] == 0.0
+
+
+def test_capa_b_semantic_fluency_and_pmi_gaia_offline():
+    """Layer-B external scorer computes fluency_bpb and positive PMI_gaia when topic aids prediction."""
+    import torch
+    from scripts.eval_hf_bpb import build_arg_parser, score_bertsos_semantic
+
+    # Verify CLI exposes --score-suite-json
+    args = build_arg_parser().parse_args(["--model", "dummy", "--score-suite-json", "x.json"])
+    assert args.score_suite_json == "x.json"
+
+    class _ByteTok:
+        def __call__(self, text, add_special_tokens=False, return_tensors="pt"):
+            return {"input_ids": torch.tensor([list(text.encode("utf-8"))], dtype=torch.long)}
+
+    class _TopicAwareLM:
+        """Mock CausalLM that assigns higher prob to 'negua' when 'Gaia:' contains 'negua'."""
+        def __call__(self, input_ids):
+            B, T = input_ids.shape
+            logits = torch.zeros((B, T, 256), dtype=torch.float32)
+            txt = bytes(input_ids[0].tolist()).decode("utf-8", errors="ignore")
+            has_negua_gaia = "Gaia:" in txt and "negua" in txt.split("Bertsoa:", 1)[0].lower()
+            for t in range(T - 1):
+                nxt = int(input_ids[0, t + 1].item())
+                logits[0, t, nxt] = 4.0 if has_negua_gaia else 1.0
+            return logits
+
+    samples = [
+        {"prompt_id": 0, "meter": "zortziko_handia",
+         "gaia": "Negua iritsi da herrira.", "text": "Negua hotza da mendian\nelurra kalean."},
+        {"prompt_id": 1, "meter": "zortziko_handia",
+         "gaia": "Uda beroa hondartzan.", "text": "Negua hotza da mendian\nelurra kalean."},
+    ]
+    res = score_bertsos_semantic(_TopicAwareLM(), _ByteTok(), samples, device=torch.device("cpu"))
+    assert res["summary"]["n"] == 2
+    assert res["summary"]["n_with_gaia"] == 2
+    on_topic, off_topic = res["samples"][0], res["samples"][1]
+    assert on_topic["pmi_gaia_bpb"] > 0.0
+    assert on_topic["cond_bpb"] < on_topic["fluency_bpb"]
+    assert abs(off_topic["pmi_gaia_bpb"]) < 1e-4
+    assert res["summary"]["positive_pmi_rate"] == 0.5

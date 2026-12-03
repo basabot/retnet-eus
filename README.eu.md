@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-274%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
+[![Tests](https://img.shields.io/badge/tests-277%20passed-brightgreen.svg)](#egiaztapena-eta-testak)
 
 > **Hizkuntza / Language:** [English (`README.md`)](README.md) · **Euskara**
 
@@ -51,7 +51,7 @@
 4. **Bertsolaritza (3. Fasea — Egiaztatzaile Kalibratua, Puro-vs-Hibrido Suitea eta 5,3M Balidazioa):**
    - Oinarrizko prosa-eredua poesiarekiko guztiz itsu mantentzen da.
    - 3. fasean bertso egituratuen pipelinea eraiki da (`build_bertsos_bdb.py` + `build_bertsos_armiarma.py` → `pack_bertsos.py`: **49.512 estrofa / 28,46 MB**, BDBko fitxen **%91,8** `[GAIA]`-rekin, `[TXANDA]` txanda normalizatuekin, `[LERROAK: N]` luzera esplizituarekin (beti `[NEURRIA]`-rekin koherentea: bertso erdiko txanda-markagatik zatitutako fragmentuak berriz elkartzen dira, gaizki etiketatutako hitz bakarreko bertso-lerroak berreskuratu, lerro galgarriak konpondu eta zuzendu ezin direnak `unknown` gisa etiketatzen dira) eta **`[OINAK]`** plangintza automatikoarekin): goiburu maskaratuko **SFT** (`--oinak-dropout` aukerakoarekin), **RFT / STaR** eta aukerako **GRPO**.
-   - **Egiaztatzailearen kalibrazioa BDBko `[NEURRIA]` gizaki-etiketen aurka (`src/bertso_eval.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, 2 mailako errima fonetikoa eta *potto* debekua: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin.
+   - **Egiaztatzailearen kalibrazioa eta A/B geruzako kalitate-metrikak (`src/bertso_eval.py`, `scripts/eval_hf_bpb.py`):** neurri parametrikoak (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia`/`txikia`/`berdina`), `syllable_range`, **`5+5` etena (zesura)**, 2 mailako errima fonetikoa, **errima lexikoa vs. atzizkiduna (*errima merkea*)**, *potto* literal eta **morfologikoaren** debekua, estrofa barruko *betelana* eta estrofako `[KALITATEA: 1|2|3]` sailkapena `pack_bertsos.py`-n (49.512 estrofatan kalibratua: %20,8 1. maila —9.721 `[GAIA]`-rekin—, %46,4 2. maila, %32,8 3. maila). BDBko `[NEURRIA]` gizaki-etiketen aurka: **%94,1–95,6** bertso-lerroko doitasuna eta **%96,5–100,0** `infer_meter` recall neurri nagusietan (`zortziko_handia` %97,8, `zortziko_txikia` %97,9, `hamarreko_txikia` %98,3), euskarazko prosan **%0,0** positibo faltsurekin. `scripts/eval_hf_bpb.py --score-suite-json`-ek kanpoko ebaluatzaile semantikoa gehitzen du (`fluency_bpb` + `PMI_gaia`, adib. `HiTZ/Latxa-Qwen3.5-2B`-rekin).
    - **O(1) Egoera-Klonazioa, `[OINAK]` Gidatua eta Byte-Mailako Errima Triea:** egoera errekurrentea **~2,4 MB** soilik denez 85M-n (12 geruza × 12 buru × 64×64 fp32 = 2.359.296 byte, luzerarekiko konstantea), `scripts/generate_bertso.py`-k `[OINAK]` goibururik onena hautatzen du `B=K` batch batean, bertso-lerroko $K$ hautagaiak batera sortzen ditu eta lerro bikoitien amaierako hitza silaba-zehatzeko eta pottorik gabeko byte-mailako errima triearekin (`RhymeLexicon`, `train` zatitik soilik eraikia) gidatzen du, jatorrizko LM log-probabilitateekin ordenatuz. *(5,3M prototipoan, zuzenketaren ondorengo SFT `seq_len=1536`, `dev_bpb` 3,10 → **1,39**, 100 prompt held-out txosten bateratuan, `K=8, T=0,85`):*
      - **LM puroa:** %0,0 baliozko (silabak %13,2, errima %3,0, aberatsa %1,0, potto %0,0; 9,9 s)
      - **`[OINAK]` soilik:** **%1,0** baliozko (silabak %32,1, errima **%27,0**, aberatsa **%19,0**, potto %22,0; 10,2 s)
@@ -75,7 +75,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Egiaztapena eta Testak (274 test offline, sarerik eta corpusik gabe)
+### 2. Egiaztapena eta Testak (277 test offline, sarerik eta corpusik gabe)
 
 ```bash
 .venv/bin/pytest tests/ -q

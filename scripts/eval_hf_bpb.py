@@ -332,7 +332,11 @@ def evaluate_causal_lm_bertsos(
                 "valid_rhyme": rew["valid_rhyme"],
                 "all_rhyme": rew["all_rhyme"],
                 "rich_rhyme": rew["rich_rhyme"],
+                "suffixal_rhyme": rew["suffixal_rhyme"],
                 "has_potto": rew["has_potto"],
+                "morph_potto": rew["morph_potto"],
+                "cesura_acc": rew["cesura_acc"],
+                "repetition_ratio": rew["repetition_ratio"],
                 "is_valid_bertso": rew["is_valid_bertso"],
                 "is_strict_valid_bertso": rew["is_strict_valid_bertso"],
                 "rhyme_words": ev.get("rhyme_words", []),
@@ -347,12 +351,146 @@ def evaluate_causal_lm_bertsos(
             model.train(was_training)
 
 
+def _score_completion_nll(
+    model,
+    tokenizer,
+    prefix: str,
+    completion: str,
+    max_ctx: int,
+    device: torch.device,
+    autocast_dtype: torch.dtype | None = None,
+) -> tuple[float, int, int]:
+    """Compute NLL (nats) strictly over ``completion`` conditioned on ``prefix``.
+
+    Returns ``(nll_nats, scored_tokens, completion_utf8_bytes)``. Both the
+    unconditional (``Bertsoa:\\n``) and topic-conditioned
+    (``Gaia: ...\\nBertsoa:\\n``) prefixes end with a newline so the completion
+    token span is aligned.
+    """
+    comp = completion.strip()
+    if not comp:
+        return 0.0, 0, 0
+    pref_ids = tokenizer(prefix, add_special_tokens=False, return_tensors="pt")["input_ids"]
+    full_ids = tokenizer(prefix + comp, add_special_tokens=False, return_tensors="pt")["input_ids"]
+    pref_len = int(pref_ids.shape[1])
+    full_len = int(full_ids.shape[1])
+    if full_len < 2 or full_len <= pref_len:
+        return 0.0, 0, 0
+    if full_len > max_ctx:
+        # Keep the full completion and as much prefix tail as fits in max_ctx
+        drop = full_len - max_ctx
+        full_ids = full_ids[:, drop:]
+        pref_len = max(0, pref_len - drop)
+        full_len = int(full_ids.shape[1])
+    chunk = full_ids.to(device)
+    ctx = (torch.autocast(device_type=("cuda" if device.type == "cuda" else "cpu"),
+                          dtype=autocast_dtype)
+           if autocast_dtype is not None else torch.no_grad())
+    with ctx:
+        out = model(chunk)
+        logits = out.logits if hasattr(out, "logits") else out
+    shift_logits = logits[0, :-1].float()
+    shift_targets = chunk[0, 1:].clone()
+    # Mask prefix target positions: target index i corresponds to token i + 1
+    mask_prefix = max(0, pref_len - 1)
+    if mask_prefix > 0:
+        shift_targets[:mask_prefix] = -100
+    valid = int((shift_targets != -100).sum().item())
+    if valid <= 0:
+        return 0.0, 0, 0
+    nll = float(F.cross_entropy(
+        shift_logits, shift_targets, ignore_index=-100, reduction="sum").item())
+    return nll, valid, len(comp.encode("utf-8"))
+
+
+@torch.no_grad()
+def score_bertsos_semantic(
+    model,
+    tokenizer,
+    samples: list[dict],
+    max_ctx: int = 2048,
+    device: torch.device | None = None,
+    autocast_dtype: torch.dtype | None = None,
+) -> dict:
+    """Layer-B external semantic scorer: Basque fluency + topic relevance (PMI).
+
+    For each generated bertso sample (with ``text`` and optional ``gaia``):
+      - ``fluency_bpb``: NLL_ext(bertso | "Bertsoa:\\n") in bits/UTF-8 byte
+        (lower = more fluent, grammatical Basque under the external model).
+      - ``cond_bpb``: NLL_ext(bertso | "Gaia: <gaia>\\nBertsoa:\\n") in bits/byte.
+      - ``pmi_gaia_bpb``: ``fluency_bpb - cond_bpb`` (> 0 indicates genuine
+        topic alignment with ``[GAIA]``; <= 0 indicates generic/off-topic text).
+    """
+    if device is None:
+        try:
+            device = next(model.parameters()).device
+        except StopIteration:
+            device = torch.device("cpu")
+
+    was_training = getattr(model, "training", False)
+    if hasattr(model, "eval"):
+        model.eval()
+    try:
+        scored: list[dict] = []
+        ln2 = math.log(2.0)
+        for item in samples:
+            text = str(item.get("text", "")).strip()
+            gaia = str(item.get("gaia") or "").strip()
+            if not text:
+                continue
+            nll_u, tok_u, n_bytes = _score_completion_nll(
+                model, tokenizer, "Bertsoa:\n", text, max_ctx, device, autocast_dtype)
+            if tok_u <= 0 or n_bytes <= 0:
+                continue
+            fluency_bpb = (nll_u / n_bytes) / ln2
+            rec: dict = {
+                "prompt_id": item.get("prompt_id"),
+                "meter": item.get("meter"),
+                "bytes": n_bytes,
+                "fluency_bpb": round(fluency_bpb, 4),
+            }
+            if gaia:
+                nll_c, tok_c, _ = _score_completion_nll(
+                    model, tokenizer, f"Gaia: {gaia}\nBertsoa:\n", text,
+                    max_ctx, device, autocast_dtype)
+                if tok_c > 0:
+                    cond_bpb = (nll_c / n_bytes) / ln2
+                    pmi_bits = (nll_u - nll_c) / ln2
+                    rec["cond_bpb"] = round(cond_bpb, 4)
+                    rec["pmi_gaia_bpb"] = round(fluency_bpb - cond_bpb, 4)
+                    rec["pmi_gaia_bits"] = round(pmi_bits, 4)
+            scored.append(rec)
+
+        if not scored:
+            return {"summary": {"n": 0}, "samples": []}
+        with_gaia = [r for r in scored if "pmi_gaia_bpb" in r]
+        summary: dict = {
+            "n": len(scored),
+            "mean_fluency_bpb": round(
+                sum(r["fluency_bpb"] for r in scored) / len(scored), 4),
+        }
+        if with_gaia:
+            summary["n_with_gaia"] = len(with_gaia)
+            summary["mean_cond_bpb"] = round(
+                sum(r["cond_bpb"] for r in with_gaia) / len(with_gaia), 4)
+            summary["mean_pmi_gaia_bpb"] = round(
+                sum(r["pmi_gaia_bpb"] for r in with_gaia) / len(with_gaia), 4)
+            summary["mean_pmi_gaia_bits"] = round(
+                sum(r["pmi_gaia_bits"] for r in with_gaia) / len(with_gaia), 4)
+            summary["positive_pmi_rate"] = round(
+                sum(1 for r in with_gaia if r["pmi_gaia_bpb"] > 0.0) / len(with_gaia), 4)
+        return {"summary": summary, "samples": scored}
+    finally:
+        if hasattr(model, "train"):
+            model.train(was_training)
+
+
 def _parse_dtype(s: str) -> torch.dtype:
     return {"bf16": torch.bfloat16, "fp16": torch.float16,
             "fp32": torch.float32, "float32": torch.float32}[s.lower()]
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", required=True,
                     help="HF model ID (e.g. HiTZ/Latxa-Qwen3.5-2B) or local path")
@@ -366,7 +504,7 @@ def main() -> None:
     ap.add_argument("--byte-window", type=int, default=16384)
     ap.add_argument("--windows-per-estratum", type=int, default=16)
     ap.add_argument("--max-ctx", type=int, default=4096)
-    # Bertso evaluation
+    # Bertso generation upper bound
     ap.add_argument("--prompts-file", default=None,
                     help="frozen JSON prompt benchmark exported by eval_bertso_suite.py")
     ap.add_argument("--zero-shot", action="store_true",
@@ -374,10 +512,19 @@ def main() -> None:
     ap.add_argument("--max-new-tokens", type=int, default=160)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-p", type=float, default=0.9)
+    # Layer-B external semantic scorer on an existing suite JSON report
+    ap.add_argument("--score-suite-json", default=None,
+                    help="score generated samples in a suite_*.json report for "
+                         "external Basque fluency (bpb) and topic relevance (PMI_gaia)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--json-out", default=None)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -452,6 +599,32 @@ def main() -> None:
             f"potto={100*s['potto_rate']:4.1f}% | "
             f"rew={s['mean_reward']:5.2f} | d2={d['distinct_2']:.3f}"
         )
+
+    if args.score_suite_json:
+        suite_payload = json.loads(Path(args.score_suite_json).read_text(encoding="utf-8"))
+        suite_samples = suite_payload.get("samples", {})
+        if isinstance(suite_samples, list):
+            suite_samples = {"default": suite_samples}
+        sem_out: dict = {}
+        for mode_name, mode_samples in suite_samples.items():
+            sem_res = score_bertsos_semantic(
+                model, tokenizer, mode_samples,
+                max_ctx=args.max_ctx, device=device,
+                autocast_dtype=(load_dtype if device.type == "cuda" else None),
+            )
+            sem_out[mode_name] = sem_res
+            sm = sem_res["summary"]
+            if sm.get("n", 0) > 0:
+                print(
+                    f"[HF SEMANTIC {mode_name:>6}] n={sm['n']} | "
+                    f"fluency={sm['mean_fluency_bpb']:.4f} bpb | "
+                    f"cond={sm.get('mean_cond_bpb', float('nan')):.4f} bpb | "
+                    f"PMI_gaia={sm.get('mean_pmi_gaia_bpb', float('nan')):+.4f} bpb "
+                    f"({sm.get('mean_pmi_gaia_bits', float('nan')):+.2f} bits, "
+                    f"pos={100*sm.get('positive_pmi_rate', 0.0):.1f}%)"
+                )
+        report["semantic_suite"] = {m: r["summary"] for m, r in sem_out.items()}
+        report["semantic_suite_samples"] = {m: r["samples"] for m, r in sem_out.items()}
 
     if args.json_out:
         out_p = Path(args.json_out)

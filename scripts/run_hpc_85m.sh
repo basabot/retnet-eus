@@ -286,13 +286,18 @@ stage_eval() {
 
   if [[ "$RUN_HF_EVAL" == "1" ]]; then
     if "$PY" -c "import transformers" 2>/dev/null; then
-      echo "=== [7/7 EVAL] External HF upper bound ($HF_MODEL) ==="
+      echo "=== [7/7 EVAL] External HF upper bound & Layer-B semantic scorer ($HF_MODEL) ==="
+      local suite_flags=()
+      if [[ -f "$OUT_ROOT/eval/suite_85m_sft_100p_k16.json" ]]; then
+        suite_flags=(--score-suite-json "$OUT_ROOT/eval/suite_85m_sft_100p_k16.json")
+      fi
       "$PY" scripts/eval_hf_bpb.py \
         --model "$HF_MODEL" \
         --dev-bin "$CORPUS_DIR/corpus_dev.bin" \
         --dev-manifest "$CORPUS_DIR/manifest_dev.jsonl" \
         --split-stats "$CORPUS_DIR/split_stats.json" \
         --prompts-file "$PROMPTS_FILE" \
+        ${suite_flags[@]+"${suite_flags[@]}"} \
         --json-out "$OUT_ROOT/eval/hf_upper_bound.json"
     else
       echo "INFO: 'transformers' not installed; skipping eval_hf_bpb.py (pip install transformers accelerate)."

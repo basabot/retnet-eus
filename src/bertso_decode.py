@@ -26,9 +26,13 @@ import torch.nn.functional as F
 from src.bertso_eval import (
     METER_DISPLAY,
     METER_PATTERNS,
+    check_morphological_potto,
     check_rhyme_quality,
     evaluate_stanza,
+    has_cesura,
+    is_suffixal_rhyme,
     rhyme_tail,
+    stanza_repetition_ratio,
     syllable_distance,
     syllable_range,
     syllable_rhyme_tail,
@@ -328,8 +332,9 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
     if not raw_lines or all(not ln for ln in raw_lines):
         return {
             "reward": -5.0, "exact_syllables": 0, "total_lines": len(pattern),
-            "has_potto": False, "valid_rhyme": False, "all_rhyme": False,
-            "rich_rhyme": False, "has_poor_rhyme": True,
+            "has_potto": False, "morph_potto": False, "valid_rhyme": False,
+            "all_rhyme": False, "rich_rhyme": False, "suffixal_rhyme": False,
+            "has_poor_rhyme": True, "cesura_acc": 0.0, "repetition_ratio": 0.0,
             "is_valid_bertso": False, "is_strict_valid_bertso": False, "eval": None,
         }
 
@@ -339,7 +344,11 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
     exact_syl = 0
     syl_reward = 0.0
     empty_lines = 0
+    ten_total = 0
+    cesura_hits = 0
     for ln, target in zip(lines, pattern):
+        if target == 10:
+            ten_total += 1
         if not ln:
             empty_lines += 1
             syl_reward -= 1.0
@@ -350,23 +359,40 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
             syl_reward += 1.0
         else:
             syl_reward += max(-0.5, 0.5 - 0.25 * diff)
+        if target == 10 and has_cesura(ln, 5, 10):
+            cesura_hits += 1
+
+    cesura_acc = (cesura_hits / ten_total) if ten_total > 0 else 1.0
+    cesura_reward = 0.25 * cesura_hits
 
     missing = max(0, len(pattern) - len(lines))
     line_reward = 0.5 if (missing == 0 and empty_lines == 0) else -0.5 * (missing + empty_lines)
 
-    # Two-tier rhyme + potto
+    # Two-tier rhyme + potto (literal & morphological) + lexical vs suffixal rhyme
     rhyme_reward = 0.0
     expected_rhymes = len(pattern) // 2
+    morph_potto = check_morphological_potto(ev["rhyme_words"])
+    suffixal_rhyme = is_suffixal_rhyme(ev["rhyme_words"])
     if len(ev["rhyme_words"]) >= 2:
         if ev["valid_rhyme"]:
             rhyme_reward += 1.5
             if ev["rich_rhyme"]:
                 rhyme_reward += 1.0
+            if suffixal_rhyme:
+                rhyme_reward -= 0.75
         else:
             rhyme_reward -= 1.0
-        rhyme_reward += 1.0 if not ev["has_potto"] else -2.5
+        if ev["has_potto"]:
+            rhyme_reward -= 2.5
+        elif morph_potto:
+            rhyme_reward -= 1.5
+        else:
+            rhyme_reward += 1.0
     else:
         rhyme_reward -= 1.5
+
+    repetition_ratio = stanza_repetition_ratio(lines)
+    rep_pen = -0.5 if repetition_ratio > 0.25 else 0.0
 
     oinak_bonus = 0.0
     if planned_oinak:
@@ -375,7 +401,8 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
                 oinak_bonus += 0.5
 
     utf8_pen = -2.0 if "\ufffd" in body else 0.0
-    total = syl_reward + line_reward + rhyme_reward + oinak_bonus + utf8_pen
+    total = (syl_reward + line_reward + rhyme_reward + cesura_reward
+             + oinak_bonus + rep_pen + utf8_pen)
 
     is_valid = (
         missing == 0
@@ -396,10 +423,14 @@ def compute_bertso_reward(text: str, meter: str = "zortziko_handia",
         "exact_syllables": exact_syl,
         "total_lines": len(pattern),
         "has_potto": ev["has_potto"],
+        "morph_potto": morph_potto,
         "valid_rhyme": ev["valid_rhyme"],
         "all_rhyme": ev["all_rhyme"],
         "rich_rhyme": ev["rich_rhyme"],
+        "suffixal_rhyme": suffixal_rhyme,
         "has_poor_rhyme": ev["has_poor_rhyme"],
+        "cesura_acc": round(cesura_acc, 4),
+        "repetition_ratio": round(repetition_ratio, 4),
         "is_valid_bertso": is_valid,
         "is_strict_valid_bertso": is_strict_valid,
         "planned_oinak": planned_oinak,
@@ -597,6 +628,10 @@ def _sample_oinak_prefix(
         else:
             score -= 6.0
         score += 8.0 if not q["has_potto"] else -25.0
+        if not q["has_potto"] and check_morphological_potto(parsed):
+            score -= 15.0
+        if is_suffixal_rhyme(parsed):
+            score -= 3.0
         score += 3.0 if len(parsed) == expected_rhymes else -1.5 * abs(len(parsed) - expected_rhymes)
         dom_syl, _ = _dominant_rhyme_tails(parsed)
         if rhyme_lexicon is not None and dom_syl is not None:
@@ -915,6 +950,8 @@ def generate_guided_bertso(
                 else:
                     diff = syllable_distance(line_txt, target_syl)
                     score += 3.0 if diff == 0 else -1.5 * diff
+                    if target_syl == 10 and has_cesura(line_txt, 5, 10):
+                        score += 1.0
 
                     if is_rhyme:
                         w = _last_clean_word(line_txt)
@@ -923,6 +960,10 @@ def generate_guided_bertso(
                         elif w in used_rhyme_words:
                             score -= 100.0
                         else:
+                            if check_morphological_potto(used_rhyme_words + [w]):
+                                score -= 40.0
+                            if len(used_rhyme_words) >= 2 and is_suffixal_rhyme(used_rhyme_words + [w]):
+                                score -= 1.5
                             tail_ok = True
                             if target_syl_tail is not None:
                                 if syllable_rhyme_tail(w) == target_syl_tail:
@@ -970,7 +1011,11 @@ def generate_guided_bertso(
             "valid_rhyme": reward_info["valid_rhyme"],
             "all_rhyme": reward_info["all_rhyme"],
             "rich_rhyme": reward_info["rich_rhyme"],
+            "suffixal_rhyme": reward_info["suffixal_rhyme"],
             "has_potto": reward_info["has_potto"],
+            "morph_potto": reward_info["morph_potto"],
+            "cesura_acc": reward_info["cesura_acc"],
+            "repetition_ratio": reward_info["repetition_ratio"],
             "is_valid_bertso": reward_info["is_valid_bertso"],
             "is_strict_valid_bertso": reward_info["is_strict_valid_bertso"],
             "state_clones": state_clones,

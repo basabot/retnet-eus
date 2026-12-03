@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-274%20passed-brightgreen.svg)](#verification--tests)
+[![Tests](https://img.shields.io/badge/tests-277%20passed-brightgreen.svg)](#verification--tests)
 
 > **Language / Hizkuntza:** **English** · [Euskara (`README.eu.md`)](README.eu.md)
 
@@ -65,7 +65,7 @@ Experimental **byte-level (token-free) Small Language Model (SLM, ~85M parameter
 4. **Bertsolaritza (Phase 3 — Calibrated Verifier, Pure-vs-Hybrid Suite & 5.3M Validation):**
    - The base prose model stays strictly blind to poetry.
    - Phase 3 packs structured Basque verse (`scripts/build_bertsos_bdb.py` + `scripts/build_bertsos_armiarma.py` → `scripts/pack_bertsos.py`: **49,512 stanzas / 28.46 MB**, **91.8%** of BDB records with `[GAIA]`, speaker turns normalized to `[TXANDA]`, explicit stanza length `[LERROAK: N]` that is guaranteed consistent with `[NEURRIA]` (short fragments split by mid-verse turn markers are reassembled, mis-tagged single-word verse lines restored, stray lines repaired, unfixable stanzas labelled `unknown`), and automatic **Chain-of-Rhyme `[OINAK]`** planning) using masked-header **SFT** (with optional `--oinak-dropout`), **RFT / STaR**, and optional **GRPO**.
-   - **Ground-truth verifier calibration (`src/bertso_eval.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, 2-tier phonetic rhyme, and strict *potto* ban. Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose.
+   - **Ground-truth verifier calibration & Layer-A/B quality metrics (`src/bertso_eval.py`, `scripts/eval_hf_bpb.py`):** parametric Basque meter suite (`kopla`, `zortziko`, `hamarreko`, `hamabiko`, `hamalauko`, `hamaseiko` × `handia` / `txikia` / `berdina`), optional-synalepha `syllable_range`, **5+5 cesura (*etena*)**, 2-tier phonetic rhyme, **lexical vs. suffixal rhyme (*errima merkea*)**, strict literal + **morphological *potto*** ban, intra-stanza *betelana* repetition, and per-stanza `[KALITATEA: 1|2|3]` grading in `pack_bertsos.py` (calibrated on 49,512 stanzas: 20.8% tier-1 with 9,721 `[GAIA]` units, 46.4% tier-2, 32.8% tier-3). Verified against human-labeled BDB `[NEURRIA]` ground truth: **94.1–95.6%** per-line syllable recall and **96.5–100.0%** `infer_meter` recall across standard meters (`zortziko_handia` 97.8%, `zortziko_txikia` 97.9%, `hamarreko_txikia` 98.3%, `hamarreko_handia` 98.2%), with **0.0%** combined false-positive rate on Basque prose. `scripts/eval_hf_bpb.py --score-suite-json` adds an external Layer-B semantic scorer (`fluency_bpb` + topic-relevance `PMI_gaia` under an external Basque CausalLM such as `HiTZ/Latxa-Qwen3.5-2B`).
    - **O(1) State-Cloning Guided Decoding & Byte-Level Rhyme Trie:** Because the full recurrent state is only **~2.4 MB** at 85M (12 layers × 12 heads × 64×64 fp32 = 2,359,296 bytes, constant in length), `scripts/generate_bertso.py` clones state at every newline `\n`, selects the strongest rhyming/potto-free `[OINAK]` prefix in one `B=K` batch, generates all $K$ candidate lines of a verse as one `B=K` batch through `step_recurrent`, and constrains closing words of rhyming lines through an exact-syllable, potto-free byte-level rhyme trie (`RhymeLexicon`, built train-only from `bertsos_manifest.jsonl`, zero dev leakage) while ranking fluency under unmasked LM log-probabilities. `scripts/eval_bertso_suite.py` benchmarks **Pure LM** vs. **LM + `[OINAK]`** vs. **Hybrid O(1)** on a frozen 100-prompt held-out BDB dev set (`data/eval/bertso_prompts_100.json`; relaxed + strict formal validity rates, prosody accuracy, `distinct-n` / rhyme / Jaccard diversity), directly comparable against external models via `scripts/eval_hf_bpb.py`.
    - **5.3M prototype (post-fix SFT at `seq_len=1536`, `dev_bpb` 3.10 → 1.39; single unified 100 held-out prompt report, `K=8, T=0.85`):**
 
@@ -111,7 +111,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Verification & Tests (274 offline tests, no corpus or network needed)
+### 2. Verification & Tests (277 offline tests, no corpus or network needed)
 
 ```bash
 .venv/bin/pytest tests/ -q
@@ -250,7 +250,7 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 │   ├── run_local_e2e.sh         # One-command local E2E validation (--quick / --afternoon)
 │   ├── run_hpc_85m.sh           # Idempotent resumable 85M HPC stage launcher (check/smoke/mfu/ab/pretrain/bpe/sft/eval)
 │   └── ...                      # Phase 1 corpus & Phase 3 Armiarma / BDB builders
-└── tests/                       # 274 offline pytest unit & regression tests
+└── tests/                       # 277 offline pytest unit & regression tests
 ```
 
 ---

@@ -29,6 +29,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.bertso_eval import (  # noqa: E402
     METER_DISPLAY,
     METER_PATTERNS,
+    classify_stanza_quality,
     extract_rhyme_words,
     infer_meter,
     normalize_meter_name,
@@ -60,14 +61,15 @@ def is_valid_bertso_record(data: dict) -> bool:
 def _format_header(data: dict, neurria_display: str,
                    oinak: list[str] | None,
                    txanda: str | None = None,
-                   num_lines: int | None = None) -> str:
-    tier = str(data.get("quality_tier", "2"))
+                   num_lines: int | None = None,
+                   tier: str | None = None) -> str:
+    tier_str = str(tier if tier is not None else data.get("quality_tier", "2"))
     author = str(data.get("egilea", "Ezezaguna")).strip() or "Ezezaguna"
     gaia = str(data.get("gaia", "")).strip()
     doinua = str(data.get("doinua", "")).strip()
     lana = str(data.get("lana", "")).strip()
 
-    header = f"[KALITATEA: {tier}]\n[EGILEA: {author}]\n"
+    header = f"[KALITATEA: {tier_str}]\n[EGILEA: {author}]\n"
     if txanda:
         header += f"[TXANDA: {txanda}]\n"
     if neurria_display and neurria_display != "Ezezaguna":
@@ -227,7 +229,8 @@ def _finalize_unit(lines: list[str], src_key: str | None
 def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
                  out_manifest: str = OUT_MANIFEST,
                  per_stanza: bool = True,
-                 include_oinak: bool = True) -> dict:
+                 include_oinak: bool = True,
+                 compute_quality: bool = True) -> dict:
     if not os.path.exists(raw_file):
         raise FileNotFoundError(f"File {raw_file} not found.")
 
@@ -240,6 +243,7 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
     relabelled = 0
     merged_units = 0
     dropped_lines = 0
+    tier_counts: dict[str, int] = {"1": 0, "2": 0, "3": 0}
     current_offset = 0
 
     with open(raw_file, "r", encoding="utf-8") as f:
@@ -296,24 +300,39 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
 
             for s_idx, (body, body_lines, oinak, txanda, meter_key,
                         neurria_display) in enumerate(units):
+                if compute_quality:
+                    q = classify_stanza_quality(
+                        body_lines,
+                        meter_key=(meter_key if meter_key != "unknown" else None),
+                    )
+                    stanza_tier = q["tier"]
+                else:
+                    q = None
+                    stanza_tier = str(data.get("quality_tier", "2"))
+                tier_counts[stanza_tier] = tier_counts.get(stanza_tier, 0) + 1
                 header = _format_header(
                     data, neurria_display, oinak if include_oinak else None,
-                    txanda=txanda, num_lines=len(body_lines))
+                    txanda=txanda, num_lines=len(body_lines), tier=stanza_tier)
                 encoded_bytes = (header + body).encode("utf-8") + EOS
                 bytes_list.append(encoded_bytes)
-                manifest_entries.append({
+                entry = {
                     "id": bid,
                     "stanza_idx": s_idx,
                     "author": str(data.get("egilea", "Ezezaguna")).strip() or "Ezezaguna",
                     "txanda": txanda,
-                    "tier": str(data.get("quality_tier", "2")),
+                    "tier": stanza_tier,
                     "neurria": neurria_display or "Ezezaguna",
                     "meter_key": meter_key or "unknown",
                     "num_lines": len(body_lines),
                     "oinak": oinak,
                     "start_byte": current_offset,
                     "byte_len": len(encoded_bytes),
-                })
+                }
+                if q is not None:
+                    entry["cesura_ratio"] = q["cesura_ratio"]
+                    entry["suffixal_rhyme"] = q["suffixal_rhyme"]
+                    entry["morph_potto"] = q["morph_potto"]
+                manifest_entries.append(entry)
                 current_offset += len(encoded_bytes)
 
     os.makedirs(os.path.dirname(out_bin) or ".", exist_ok=True)
@@ -332,12 +351,13 @@ def pack_bertsos(raw_file: str = RAW_FILE, out_bin: str = OUT_BIN,
         "relabelled_meters": relabelled,
         "merged_units": merged_units,
         "dropped_lines": dropped_lines,
+        "tier_counts": tier_counts,
         "bytes": current_offset,
         "skipped_corrupt": skipped_corrupt,
         "skipped_dup": skipped_dup,
     }
     print(f"Packed {stats['packed']} bertso units ({stats['unique_docs']} docs, "
-          f"inferred_meters={inferred_count}, relabelled={relabelled}, "
+          f"tiers={tier_counts}, inferred_meters={inferred_count}, relabelled={relabelled}, "
           f"merged={merged_units}, dropped_lines={dropped_lines}) into {out_bin} "
           f"({stats['bytes']} B; skipped corrupt={skipped_corrupt}, dup={skipped_dup}).")
     return stats
