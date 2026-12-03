@@ -255,6 +255,16 @@ Or run each stage explicitly in strict order (every step targets `data/corpus/la
 
 ---
 
+## Roadmap (Post-H100 85M — Toward Artistic Understanding)
+
+Because the 85M base model is trained poetry-blind on `latxa_open`, Phase 3 artistic alignment can be iterated directly on top of the frozen 85M base checkpoint:
+
+1. **Backwards planning (*"atzetik aurrera"*) SFT (`[AZKEN_PUNTUA]`):** A/B test explicit punchline planning before verse 1 (`[GAIA] -> [OINAK] -> [AZKEN_PUNTUA] -> [BERTSOA]`), aligning autoregressive generation with how bertsolaris compose (inventing the closing *arrazoia* first and building lines 1–6 to land on it).
+2. **Artistic evaluation calibrated to *Txapelketa* judges:** Build a 50–100 pair validation benchmark from *Txapelketa Nagusia* *ganbara/kartzela* rounds (same `[GAIA]`, official high vs. low jury scores) to calibrate a pairwise Basque rubric (*Gaia*, *Euskara eta joskera*, *Errimaren dotorezia*, *Ideia eta azken puntua*) against human expert judgment.
+3. **Intrinsic SLM comprehension & composite RLVR/DPO:** Add a `Best-of-K` (no-trie) baseline in `eval_bertso_suite.py` to separate what the 85M SLM truly internalizes from hard decoding constraints, and combine Layer-A prosody (5+5 cesura, non-suffixal rhyme, zero morphological *potto*) with Layer-B external fluency/`PMI_gaia` and calibrated pairwise preference signals.
+
+---
+
 ## Related Work & References
 
 RETNET-EUS builds on and learns from the following open research lines:

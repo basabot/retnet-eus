@@ -99,6 +99,16 @@ Erabili [`scripts/run_hpc_85m.sh`](scripts/run_hpc_85m.sh) jaurtitzaile idempote
 
 ---
 
+## Hurrengo Urratsak (H100 85M ondoren — Balio Artistikorantz)
+
+85M oinarrizko eredua poesiarekiko itsu entrenatzen denez `latxa_open`-en, 3. faseko lerrokatze artistikoa zuzenean probatu ahal izango da oinarrizko checkpoint horren gainean:
+
+1. ***"Atzetik aurrera"* SFT plangintza (`[AZKEN_PUNTUA]`):** 1. bertso-lerroa idatzi aurretik amaierako kolpea planifikatzeko A/B proba (`[GAIA] -> [OINAK] -> [AZKEN_PUNTUA] -> [BERTSOA]`), ereduaren sorkuntza-ordena bertsolariaren pentsamoldearekin (*azken puntutik hasi*) lerrokatzeko.
+2. **Txapelketako epaimahaiarekin kalibratutako ebaluazio artistikoa:** *Txapelketa Nagusiko* *ganbara/kartzela* saioetatik 50–100 bikote erreal eraiki (`[GAIA]` bera, epaimahaiaren puntuazio altua vs. baxua) eta euskarazko bikotekako ebaluatzailea (*Gaia*, *Euskara eta joskera*, *Errimaren dotorezia*, *Ideia eta azken puntua*) gizaki-irizpidearekin kalibratu.
+3. **SLMaren berezko ulermena eta RLVR/DPO konposatua:** `Best-of-K` (trierik gabeko) baselinea gehitu `eval_bertso_suite.py`-n 85M ereduak berez barneratzen duena dekodifikatzailearen laguntzatik bereizteko, eta A geruzako prosodia (5+5 etena, errima lexikoa, potto morfologikorik gabe) B geruzako `fluency_bpb`/`PMI_gaia` eta bikotekako epaile kalibratuarekin konbinatu.
+
+---
+
 ## Erreferentziak eta Oinarrizko Lanak
 
 RETNET-EUS honako ikerketa eta proiektu irekietan oinarritu eta ikasi du:
